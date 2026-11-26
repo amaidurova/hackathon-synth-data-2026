@@ -1,7 +1,7 @@
 {
-  "real_data_path": "/home/irene/projects/hackathon-synth-data-2026/data",
-  "synthetic_data_path": "/home/irene/projects/hackathon-synth-data-2026/data/example_synthetic_data.parquet",
-  "evaluation_output_path": "/home/irene/projects/hackathon-synth-data-2026/example_evaluation_output",
+  "real_data_path": "C:/Users/amaidurova/documents/ec3/hackathon-synth-data-2026/data",
+  "synthetic_data_path": "C:/Users/amaidurova/documents/ec3/hackathon-synth-data-2026/data/example_synthetic_data.parquet",
+  "evaluation_output_path": "C:/Users/amaidurova/documents/ec3/hackathon-synth-data-2026/example_evaluation_output",
   "validate_only": false,
   "data_specs": {
   "identifier_var": "recordid",
@@ -258,9 +258,9 @@
     "n_bins_histograms": 20,
     "save_histograms": false,
     "random_state_classifier": 42,
-    "score_weights": {"marginals": 1, 
-                    "correlation": 1, 
-                    "dependency": 1, 
+    "score_weights": {"marginals": 1,
+                    "correlation": 1,
+                    "dependency": 1,
                     "missingness": 1}
   },
   "downstream_model_kwargs": {
@@ -274,5 +274,5 @@
     "threshold": 0.5,
     "n_bootstrap": 2000
   }
-  
+
 }
