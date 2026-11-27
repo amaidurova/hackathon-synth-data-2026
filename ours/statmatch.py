@@ -36,6 +36,18 @@ def make_units(cols):
     return list(groups.values())
 
 
+def eval_frame(df, cats):
+    """Category codes -> labels, so discretize() treats them as categories like the evaluator does
+    (as floats they would be cut into quantile bins, and the swaps would chase the wrong target)."""
+    if not cats:
+        return df
+    out = df.copy()
+    for c in cats:
+        if c in out:
+            out[c] = out[c].map(lambda v: "nan" if pd.isna(v) else f"c{int(v)}").astype(object)
+    return out
+
+
 def _codes(df):
     """Bin codes exactly as the evaluator's mi_matrix computes them."""
     from hackathon_synth_data_2026.fidelity import discretize
@@ -61,9 +73,46 @@ def _corr(n, si, sj, sii, sjj, sij):
     return 0.0
 
 
+# Rule kinds checked during swaps (see match_statistics(rules=...)):
+#   0  a <= b            1  a == b (when both present)
+#   2  a == v -> b == w (or b missing)      3  a == v -> b <= w      4  a == v -> b >= w
+@njit(cache=True)
+def _rule_broken(Q, unit_of, u, row, other, r, rk, ra, rb, rv, rw, swapped):
+    """1 if rule r fails in `row`, where unit u's values come from `other` when swapped."""
+    ca, cb = ra[r], rb[r]
+    xa = Q[other, ca] if (swapped and unit_of[ca] == u) else Q[row, ca]
+    xb = Q[other, cb] if (swapped and unit_of[cb] == u) else Q[row, cb]
+    k = rk[r]
+    if k == 0:
+        return 1 if xa > xb else 0
+    if k == 1:
+        return 1 if (not np.isnan(xa) and not np.isnan(xb) and xa != xb) else 0
+    if xa != rv[r]:
+        return 0
+    if k == 2:
+        return 1 if (not np.isnan(xb) and xb != rw[r]) else 0
+    if k == 3:
+        return 1 if xb > rw[r] else 0
+    return 1 if xb < rw[r] else 0
+
+
+@njit(cache=True)
+def _swap_breaks_rules(Q, unit_of, u, a, b, rptr, rlist, rk, ra, rb, rv, rw):
+    """True if swapping unit u between rows a and b breaks more rules than it repairs."""
+    before = 0
+    after = 0
+    for t in range(rptr[u], rptr[u + 1]):
+        r = rlist[t]
+        before += _rule_broken(Q, unit_of, u, a, b, r, rk, ra, rb, rv, rw, False)
+        before += _rule_broken(Q, unit_of, u, b, a, r, rk, ra, rb, rv, rw, False)
+        after += _rule_broken(Q, unit_of, u, a, b, r, rk, ra, rb, rv, rw, True)
+        after += _rule_broken(Q, unit_of, u, b, a, r, rk, ra, rb, rv, rw, True)
+    return after > before
+
+
 @njit(cache=True)
 def _run(Rk, Ob, B, uflat, uptr, unit_of, N, SX, SXX, SXY, C, S, H, Tc, Tm, validc, Ec, Em, idx,
-         n_iter, wc, wm, seed, reseed):
+         n_iter, wc, wm, seed, reseed, Q, rptr, rlist, rk, ra, rb, rv, rw):
     # Seeded once; later chunks continue the same random stream, so running the swaps in chunks
     # (to report progress) gives exactly the same result as one long run.
     if reseed:
@@ -95,6 +144,8 @@ def _run(Rk, Ob, B, uflat, uptr, unit_of, N, SX, SXX, SXY, C, S, H, Tc, Tm, vali
                 same = False
                 break
         if same:
+            continue
+        if rptr[u + 1] > rptr[u] and _swap_breaks_rules(Q, unit_of, u, a, b, rptr, rlist, rk, ra, rb, rv, rw):
             continue
         dc = 0.0
         dm = 0.0
@@ -173,17 +224,23 @@ def _run(Rk, Ob, B, uflat, uptr, unit_of, N, SX, SXX, SXY, C, S, H, Tc, Tm, vali
                 Rk[a, i], Rk[b, i] = Rk[b, i], Rk[a, i]
                 Ob[a, i], Ob[b, i] = Ob[b, i], Ob[a, i]
                 B[a, i], B[b, i] = B[b, i], B[a, i]
+                Q[a, i], Q[b, i] = Q[b, i], Q[a, i]
             idx[u, a], idx[u, b] = idx[u, b], idx[u, a]
     return accepted, total
 
 
 def match_statistics(syn, real, cols, n_iter=2_000_000, seed=0, w_corr=1.0, w_mi=1.0, verbose=False,
-                     units=None, corr_cols=None, progress=None):
+                     units=None, corr_cols=None, progress=None, rules=(), cat_cols=()):
     """Return syn with blocks of `cols` swapped between rows to match real's correlations and MI.
 
     units: list of column groups swapped together (default: the ICU suffix groups).
     corr_cols: columns whose rank correlations count (default: all); leave out unordered categories.
     progress: optional callback taking the finished share (0-1); the result does not depend on it.
+    cat_cols: encoded category columns; their mutual information is measured on categories, as the
+        evaluator does, not on quantile bins of their codes.
+    rules: (kind, a, b, v, w) tuples on the encoded values (kinds above _rule_broken). A swap is
+        rejected if it breaks more of them in the two rows than it repairs, so tied columns can move
+        one at a time without breaking their rules (no need to lock them into one block).
     """
     from hackathon_synth_data_2026.fidelity import matrix_diff, mi_matrix
 
@@ -202,7 +259,8 @@ def match_statistics(syn, real, cols, n_iter=2_000_000, seed=0, w_corr=1.0, w_mi
     Rk = np.zeros_like(X0)
     for j in range(p):
         Rk[Ob[:, j], j] = rankdata(X0[Ob[:, j], j])
-    B = _codes(syn[cols])
+    cat_cols = [c for c in cat_cols if c in pos]
+    B = _codes(eval_frame(syn[cols], cat_cols))
     K = int(B.max()) + 1
 
     O = Ob.astype(float)
@@ -218,7 +276,7 @@ def match_statistics(syn, real, cols, n_iter=2_000_000, seed=0, w_corr=1.0, w_mi
 
     real_f = real[cols]
     Tc = real_f.corr("spearman").to_numpy()
-    Tm_df = mi_matrix(real_f)
+    Tm_df = mi_matrix(eval_frame(real_f, cat_cols))
     Tm = Tm_df.to_numpy()
     validc = ~np.isnan(Tc) & ~np.eye(p, dtype=bool)
     if corr_cols is not None:
@@ -247,19 +305,29 @@ def match_statistics(syn, real, cols, n_iter=2_000_000, seed=0, w_corr=1.0, w_mi
     base = real_f.apply(lambda c: pd.Series(rng.permutation(c.values), index=c.index))
     cc = cols if corr_cols is None else [c for c in cols if c in set(corr_cols)]
     bc = matrix_diff(real_f[cc].corr("spearman"), base[cc].corr("spearman")) if len(cc) > 1 else 0.0
-    bm = matrix_diff(Tm_df, mi_matrix(base))
+    bm = matrix_diff(Tm_df, mi_matrix(eval_frame(base, cat_cols)))
     P, Pc = p * (p - 1), max(len(cc) * (len(cc) - 1), 1)
     wc = w_corr / (Pc * bc) if bc > 0 else 0.0
     wm = w_mi / (P * bm) if bm > 0 else 0.0
     obj0 = wc * Ec.sum() + wm * Em.sum()
 
     idx = np.tile(np.arange(n), (len(units), 1))
+    Q = np.array(X0, copy=True)
+    rules = [r for r in rules if r[1] in pos and r[2] in pos]
+    rk = np.array([r[0] for r in rules], dtype=np.int64)
+    ra = np.array([pos[r[1]] for r in rules], dtype=np.int64)
+    rb = np.array([pos[r[2]] for r in rules], dtype=np.int64)
+    rv = np.array([r[3] for r in rules], dtype=float)
+    rw = np.array([r[4] for r in rules], dtype=float)
+    per_unit = [[k for k, r in enumerate(rules) if unit_of[ra[k]] == u or unit_of[rb[k]] == u] for u in range(len(units))]
+    rptr = np.cumsum([0] + [len(x) for x in per_unit]).astype(np.int64)
+    rlist = np.array([k for x in per_unit for k in x], dtype=np.int64)
     chunks = 20 if progress else 1
     acc, gain = 0, 0.0
     for k in range(chunks):
         m = n_iter // chunks + (1 if k < n_iter % chunks else 0)
         a, g = _run(Rk, Ob, B, uflat, uptr, unit_of, N, SX, SXX, SXY, C, S, H, Tc, Tm, validc,
-                    Ec, Em, idx, m, wc, wm, seed, k == 0)
+                    Ec, Em, idx, m, wc, wm, seed, k == 0, Q, rptr, rlist, rk, ra, rb, rv, rw)
         acc, gain = acc + a, gain + g
         if progress:
             progress((k + 1) / chunks)
