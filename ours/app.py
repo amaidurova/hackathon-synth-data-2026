@@ -212,6 +212,64 @@ def scatter_chart(R, S, x, y, n=1500, seed=0):
     return alt.hconcat(*parts).resolve_scale(x="shared", y="shared")
 
 
+UNSEEN_C = "#9fc6f2" if not DARK else "#1f5c9e"  # lighter blue: real rows the generator learned from
+
+
+def map_chart(v):
+    pts = pd.DataFrame([dict(x=x, y=y, source="real (unseen rows)") for x, y in v["real"]]
+                       + [dict(x=x, y=y, source="synthetic") for x, y in v["synthetic"]])
+    return alt.Chart(pts).mark_circle(size=26, opacity=0.45).encode(
+        x=alt.X("x:Q", title="direction 1", axis=alt.Axis(labels=False, ticks=False, grid=False)),
+        y=alt.Y("y:Q", title="direction 2", axis=alt.Axis(labels=False, ticks=False, grid=False)),
+        color=alt.Color("source:N", scale=alt.Scale(domain=["real (unseen rows)", "synthetic"], range=[REAL_C, SYN_C]),
+                        legend=alt.Legend(title=None, orient="top")),
+        tooltip=[alt.Tooltip("source:N")]).properties(height=360)
+
+
+def telling_chart(rows):
+    d = pd.DataFrame(rows)
+    return alt.Chart(d).mark_bar(color=SYN_C).encode(
+        x=alt.X("share:Q", title="share of the classifier's evidence", axis=alt.Axis(format=".0%", tickCount=4)),
+        y=alt.Y("column:N", sort="-x", title=None),
+        tooltip=[alt.Tooltip("column:N"), alt.Tooltip("share:Q", format=".0%")]).properties(height=28 * len(d) + 20)
+
+
+def distance_chart(v):
+    hi = float(np.percentile(v["real"] + v["synthetic"], 99))
+    edges = np.linspace(0, hi, 31)
+    rows = []
+    for name, vals in (("real (unseen rows)", v["real"]), ("synthetic", v["synthetic"])):
+        h = np.histogram(np.clip(vals, 0, hi), edges)[0]
+        rows += [dict(source=name, x=(a + b) / 2, share=c / max(h.sum(), 1)) for a, b, c in zip(edges[:-1], edges[1:], h)]
+    d = pd.DataFrame(rows)
+    return alt.Chart(d).mark_area(opacity=0.35, interpolate="step").encode(
+        x=alt.X("x:Q", title="distance to the closest training row (0 = identical)"),
+        y=alt.Y("share:Q", title="share of rows", axis=alt.Axis(format="%"), stack=None),
+        color=alt.Color("source:N", scale=alt.Scale(domain=["real (unseen rows)", "synthetic"], range=[REAL_C, SYN_C]),
+                        legend=alt.Legend(title=None, orient="top")),
+        tooltip=[alt.Tooltip("source:N"), alt.Tooltip("x:Q", format=".3f", title="distance"),
+                 alt.Tooltip("share:Q", format=".1%")]).properties(height=300)
+
+
+def subgroup_chart(rows, column, outcome):
+    names = ["real (fitted rows)", "real (unseen rows)", "synthetic"]
+    mine = sorted((r for r in rows if r["column"] == column), key=lambda r: r.get("order", 0))
+    d = pd.DataFrame([dict(group=r["group"], source=n, value=r[n], n=r[f"n {n}"]) for r in mine for n in names])
+    return alt.Chart(d).mark_bar().encode(
+        x=alt.X("group:N", title=column, sort=[r["group"] for r in mine], axis=alt.Axis(labelAngle=0, labelLimit=160)),
+        xOffset=alt.XOffset("source:N", sort=names),
+        y=alt.Y("value:Q", title=outcome, axis=alt.Axis(format="%" if outcome.startswith("share") else "")),
+        color=alt.Color("source:N", sort=names, scale=alt.Scale(domain=names, range=[UNSEEN_C, REAL_C, SYN_C]),
+                        legend=alt.Legend(title=None, orient="top")),
+        tooltip=[alt.Tooltip("group:N"), alt.Tooltip("source:N"), alt.Tooltip("value:Q", format=".3f"),
+                 alt.Tooltip("n:Q", title="rows")]).properties(height=280)
+
+
+def verdict(level, text):
+    icon = {"good": "✅", "mixed": "⚠️", "bad": "❌"}[level]
+    return f"{icon} {text}"
+
+
 # ---------------------------------------------------------------------------
 
 st.title("Synthetic data generator")
@@ -380,8 +438,77 @@ c2.download_button("Download Parquet", to_bytes(syn, "parquet"), f"{Path(name).s
                    width="stretch")
 
 kinds = {c: i["kind"] for c, i in rep["columns"].items()}
-t_data, t_cmp, t_rel, t_rules, t_types, t_raw = st.tabs(["Synthetic data", "Compare columns", "Relationships",
-                                                          "Rules learned", "Column types", "Report"])
+t_valid, t_data, t_cmp, t_rel, t_rules, t_types, t_raw = st.tabs(
+    ["Is it valid?", "Synthetic data", "Compare columns", "Relationships", "Rules learned", "Column types", "Report"])
+with t_valid:
+    v = rep.get("validity")
+    if not v:
+        st.info("These checks need held-out rows (set *Held out for the report* above 0) and a fresh run.")
+    else:
+        st.markdown("Three checks the generator was **never tuned on**, all against real rows it never saw. "
+                    "The scores above can be raised by optimising them; these cannot, so they are the evidence "
+                    "that the synthetic data is valid, not just well scored.")
+        c, d, sg = v["classifier"], v["distances"], v.get("subgroups")
+        auc = c["auc"]
+        lvl = "good" if auc < 0.6 else "mixed" if auc < 0.75 else "bad"
+        ratio = d["median_synthetic"] / max(d["median_real"], 1e-12)
+        copy_ok = ratio >= 0.9 and d["share_closer_than_real_p5"] <= 0.1 and rep.get("exact_copies", 0) == 0
+        k1, k2, k3 = st.columns(3)
+        k1.metric("Can a model tell them apart?", f"AUC {auc:.2f}",
+                  help="A classifier is trained to separate synthetic rows from real rows the generator never saw "
+                       "(5-fold cross-validation). 0.50 = no better than a coin toss, 1.00 = always right.")
+        k1.caption(verdict(lvl, {"good": "Hard to tell apart", "mixed": "Some differences a model can pick up",
+                                 "bad": "Easy to tell apart"}[lvl]) + f" · two real samples: {c['auc_reference']:.2f}")
+        k2.metric("Copies of real patients?", f"{rep.get('exact_copies', 0):.0%} exact copies",
+                  help="Distance from each row to its closest training row, for synthetic rows and for real rows "
+                       "the generator never saw. A generator that memorises puts its rows much closer.")
+        k2.caption(verdict("good" if copy_ok else "mixed",
+                           f"As far from the training rows as unseen real rows (median {d['median_synthetic']:.3f} vs "
+                           f"{d['median_real']:.3f})" if copy_ok else
+                           f"Closer to the training rows than unseen real rows (median {d['median_synthetic']:.3f} vs "
+                           f"{d['median_real']:.3f})"))
+        if sg and sg.get("gap_synthetic") is not None:
+            ok = sg["gap_synthetic"] <= 1.5 * sg["gap_real"] + 0.005
+            k3.metric("Outcome by subgroup", f"±{sg['gap_synthetic']:.3f}",
+                      help=f"Average gap between synthetic and unseen real rows in the {sg['outcome']} per subgroup. "
+                           "The gap between two sets of real rows (fitted vs unseen) shows how much is just chance.")
+            k3.caption(verdict("good" if ok else "mixed",
+                               (f"Within sampling noise (two real samples differ by ±{sg['gap_real']:.3f})" if ok else
+                                f"Larger than sampling noise (±{sg['gap_real']:.3f} between two real samples)")))
+        else:
+            k3.caption("Outcome by subgroup needs a yes/no or numeric column to predict.")
+
+        st.divider()
+        st.markdown("#### 1 · Can a model tell synthetic rows from real ones?")
+        left, right = st.columns([3, 2])
+        with left:
+            st.altair_chart(map_chart(v["map"]), width="stretch", theme="streamlit")
+            st.caption("Each dot is one row, placed by all its columns at once (a 2D summary). Overlapping clouds "
+                       "mean the synthetic rows occupy the same space as real ones; a separate orange cluster would "
+                       "be rows unlike any real patient.")
+        with right:
+            st.markdown(f"Classifier AUC **{auc:.2f}** on {c['rows']:,} rows of each (two samples of real rows: "
+                        f"**{c['auc_reference']:.2f}**). Columns that give the synthetic rows away most:")
+            st.altair_chart(telling_chart(c["telling_columns"]), width="stretch", theme="streamlit")
+            st.caption("These are where to look first if the AUC is above 0.5.")
+        st.markdown("#### 2 · Did it copy or memorise real patients?")
+        st.altair_chart(distance_chart(d), width="stretch", theme="streamlit")
+        st.caption(f"Distance from each row to its closest training row, as the mean difference per column. "
+                   f"Synthetic rows (orange) sit as far from the training rows as real rows the generator never saw "
+                   f"(blue) when the two curves overlap; memorised rows would pile up near 0. "
+                   f"{d['share_closer_than_real_p5']:.1%} of synthetic rows are closer than the closest 5% of unseen "
+                   f"real rows (about 5% is expected).")
+        if sg and sg["rows"]:
+            st.markdown(f"#### 3 · Is the link to the outcome kept? ({sg['outcome']} by subgroup)")
+            cols_sg = list(dict.fromkeys(r["column"] for r in sg["rows"]))
+            pick = st.radio("Subgroups", cols_sg, horizontal=True, label_visibility="collapsed")
+            st.altair_chart(subgroup_chart(sg["rows"], pick, sg["outcome"]), width="stretch", theme="streamlit")
+            st.caption("The four groupings most linked to the outcome in the real data. Light blue and blue are two "
+                       "sets of real rows, so their difference is what chance alone does; orange should fall within "
+                       "that range. Hover a bar for the number of rows.")
+            if rep.get("temperature") is not None and rep["temperature"] < 1:
+                st.warning("Competition mode is on: the outcome is redrawn with less noise than the real data, so "
+                           "subgroup gaps are expected to be exaggerated here.", icon="⚠️")
 with t_data:
     st.dataframe(syn.head(500), width="stretch", height=360)
     st.caption(f"{len(syn):,} synthetic rows; showing the first 500.")

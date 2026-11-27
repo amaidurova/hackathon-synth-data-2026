@@ -626,6 +626,140 @@ def _ratio_score(r):
     return float(min(r, 1 / r)) if r and r > 0 and np.isfinite(r) else 0.0
 
 
+def _label(schema, col, v):
+    """Readable value for the validity charts."""
+    if v is None or (isinstance(v, float) and np.isnan(v)):
+        return "missing"
+    k = schema[col]["kind"]
+    if k == "category":
+        return str(schema[col]["levels"][int(v)])
+    if k == "bool":
+        return "yes" if v == 1 else "no"
+    return f"{v:g}"
+
+
+def validity(train_f, hold_f, syn_f, schema, target=None, task=None, seed=0, n_points=600):
+    """Three checks the generator is never tuned on, for the app's "Is it valid?" tab. All use real rows
+    the generator never saw, so neither copying nor fitting the scores can pass them.
+
+      classifier  Can a model tell synthetic rows from unseen real rows? Cross-validated AUC: 0.5 = no
+                  better than a coin, 1 = always. Reference: the same test on two samples of real rows.
+                  Plus a 2D map (PCA on the same per-column distances as the privacy test) of both.
+      distances   Distance from each row to its closest training row (mean per-column difference, 0-1),
+                  for synthetic rows and for unseen real rows. Similar curves = no memorising; copies would
+                  pile up at 0.
+      subgroups   The outcome in the subgroups most linked to it (categories, true/false, quarters of a
+                  number), in the fitted real rows, the unseen real rows and the synthetic rows. The gap
+                  between the two real columns is the sampling noise to compare the synthetic gap with.
+    """
+    from sklearn.decomposition import PCA
+    from sklearn.metrics import roc_auc_score
+    from sklearn.model_selection import StratifiedKFold
+    from sklearn.neighbors import NearestNeighbors
+    from xgboost import XGBClassifier
+    rng = np.random.default_rng(seed)
+    cols = list(train_f.columns)
+    out = {}
+
+    # 1. real-vs-synthetic classifier
+    m = int(min(len(hold_f), len(syn_f), len(train_f), 2000))
+
+    def c2st(a, b, reps=2):
+        aucs = []
+        for r in range(reps):
+            xa = a.iloc[rng.choice(len(a), m, replace=False)][cols]
+            xb = b.iloc[rng.choice(len(b), m, replace=False)][cols]
+            X, y = pd.concat([xa, xb], ignore_index=True), np.r_[np.zeros(m), np.ones(m)]
+            p = np.zeros(2 * m)
+            for tr_i, te_i in StratifiedKFold(5, shuffle=True, random_state=seed + r).split(X, y):
+                mdl = XGBClassifier(n_estimators=200, max_depth=4, learning_rate=0.1, random_state=seed, tree_method="hist")
+                p[te_i] = mdl.fit(X.iloc[tr_i], y[tr_i]).predict_proba(X.iloc[te_i])[:, 1]
+            aucs.append(roc_auc_score(y, p))
+        return float(np.mean(aucs))
+
+    out["classifier"] = dict(auc=c2st(hold_f, syn_f), auc_reference=c2st(hold_f, train_f), rows=m)
+    # which columns give the synthetic rows away (share of the classifier's split gain)
+    xa = hold_f.iloc[rng.choice(len(hold_f), m, replace=False)][cols]
+    xb = syn_f.iloc[rng.choice(len(syn_f), m, replace=False)][cols]
+    mdl = XGBClassifier(n_estimators=200, max_depth=4, learning_rate=0.1, random_state=seed, tree_method="hist")
+    mdl.fit(pd.concat([xa, xb], ignore_index=True), np.r_[np.zeros(m), np.ones(m)])
+    gain = pd.Series(mdl.get_booster().get_score(importance_type="total_gain")).reindex(cols).fillna(0)
+    gain = gain / gain.sum() if gain.sum() > 0 else gain
+    out["classifier"]["telling_columns"] = [dict(column=c, share=float(v)) for c, v in gain.sort_values(ascending=False).head(8).items()]
+    k = min(n_points, len(hold_f), len(syn_f))
+    hs = hold_f.iloc[rng.choice(len(hold_f), k, replace=False)][cols]
+    ss = syn_f.iloc[rng.choice(len(syn_f), k, replace=False)][cols]
+    H, S = _distance_space([hs, ss], schema, train_f[cols])
+    xy = PCA(2, random_state=seed).fit(np.vstack([H, S])).transform(np.vstack([H, S]))
+    out["map"] = dict(real=np.round(xy[:k], 4).tolist(), synthetic=np.round(xy[k:], 4).tolist())
+
+    # 2. distance to the closest training row
+    hq = hold_f.iloc[rng.choice(len(hold_f), min(2000, len(hold_f)), replace=False)][cols]
+    sq = syn_f.iloc[rng.choice(len(syn_f), min(2000, len(syn_f)), replace=False)][cols]
+    T, H, S = _distance_space([train_f[cols], hq, sq], schema, train_f[cols])
+    nn = NearestNeighbors(n_neighbors=1, metric="manhattan", algorithm="brute").fit(T)
+    dh, ds = nn.kneighbors(H)[0][:, 0] / len(cols), nn.kneighbors(S)[0][:, 0] / len(cols)
+    out["distances"] = dict(real=np.round(dh, 5).tolist(), synthetic=np.round(ds, 5).tolist(),
+                            median_real=float(np.median(dh)), median_synthetic=float(np.median(ds)),
+                            share_closer_than_real_p5=float(np.mean(ds < np.percentile(dh, 5))))
+
+    # 3. outcome by subgroup
+    if target and task in ("binary", "regression"):
+        pos = train_f[target].value_counts().idxmin() if task == "binary" else None
+        y_of = (lambda f: (f[target] == pos).astype(float).where(f[target].notna())) if task == "binary" \
+            else (lambda f: f[target])
+        groups = []
+        for c in cols:
+            if c == target:
+                continue
+            v = train_f[c]
+            nun = v.nunique()
+            if schema[c]["kind"] in ("category", "bool") or nun <= 10:
+                if not 2 <= nun <= 10:
+                    continue
+                key = (lambda c: lambda f: f[c].map(lambda x: _label(schema, c, x)))(c)
+                order = key(train_f).value_counts().index.tolist()  # most common first
+            elif schema[c]["kind"] == "numeric":
+                edges = np.unique(np.nanquantile(v, [0.25, 0.5, 0.75]))
+                if len(edges) < 2:
+                    continue
+                names = [f"≤ {edges[0]:g}"] + [f"{a:g}–{b:g}" for a, b in zip(edges[:-1], edges[1:])] + [f"> {edges[-1]:g}"]
+                key = (lambda c, e, nm: lambda f: pd.Series(np.where(f[c].isna(), "missing",
+                       np.array(nm, dtype=object)[np.searchsorted(e, f[c].fillna(0).to_numpy(), side="left")]), index=f.index))(c, edges, names)
+                order = names + ["missing"]  # low to high
+            else:
+                continue
+            g = pd.DataFrame({"g": key(train_f), "y": y_of(train_f)}).dropna().groupby("g")["y"].agg(["mean", "size"])
+            g = g[g["size"] >= 30]
+            if len(g) < 2:
+                continue
+            strength = float(np.sqrt(np.average((g["mean"] - np.average(g["mean"], weights=g["size"])) ** 2, weights=g["size"])))
+            groups.append((strength, c, key, order))
+        groups.sort(key=lambda t: -t[0])
+        rows, err_syn, err_ref, wts = [], [], [], []
+        for strength, c, key, order in groups[:4]:
+            stats = {}
+            for name, f in (("real (fitted rows)", train_f), ("real (unseen rows)", hold_f), ("synthetic", syn_f)):
+                stats[name] = pd.DataFrame({"g": key(f), "y": y_of(f)}).dropna().groupby("g")["y"].agg(["mean", "size"])
+            for lv, r in stats["real (unseen rows)"].iterrows():
+                if r["size"] < 20 or lv not in stats["real (fitted rows)"].index:
+                    continue
+                vals = {name: (float(st["mean"].get(lv, np.nan)), int(st["size"].get(lv, 0))) for name, st in stats.items()}
+                rows.append(dict(column=c, group=str(lv), order=order.index(lv) if lv in order else len(order),
+                                 **{f"{n}": v[0] for n, v in vals.items()},
+                                 **{f"n {n}": v[1] for n, v in vals.items()}))
+                if np.isfinite(vals["synthetic"][0]):
+                    err_syn.append(abs(vals["synthetic"][0] - vals["real (unseen rows)"][0]))
+                    err_ref.append(abs(vals["real (fitted rows)"][0] - vals["real (unseen rows)"][0]))
+                    wts.append(r["size"])
+        out["subgroups"] = dict(
+            outcome=(f"share with {target} = {_label(schema, target, pos)}" if task == "binary" else f"mean {target}"),
+            rows=rows,
+            gap_synthetic=float(np.average(err_syn, weights=wts)) if wts else None,
+            gap_real=float(np.average(err_ref, weights=wts)) if wts else None)
+    return out
+
+
 def evaluate(train_f, hold_f, syn_f, schema, target, task, seed=0, qi_extra=(), n_boot=300, progress=None):
     """Score the synthetic table, and two references scored the same way:
       real   the training rows themselves, i.e. what real data gets (the ceiling)
@@ -690,6 +824,8 @@ def evaluate(train_f, hold_f, syn_f, schema, target, task, seed=0, qi_extra=(), 
     rep["closer_to_train"] = rep["privacy_groups"]["all columns"]["closer"]
     step(0.9)
     rep["privacy_floor"] = _privacy(train_f, hold_f, floor_f, schema, groups, rng)[0]
+    step(0.93)
+    rep["validity"] = validity(train_f, hold_f, syn_f, schema, target, task, seed)
     step(1.0)
 
     has_u = "utility" in rep  # no target, or a target even real data cannot predict: two parts only
