@@ -12,6 +12,8 @@ What is learned from the data instead of written for the ICU table (see synth.py
     and diastolic <= systolic by itself.
   - Swap blocks for statistic matching: columns linked by a rule or by an identical missing
     pattern move together, so the rules keep holding.
+  - Category rules: "if work_type = children then ever_married = No" or "... then age <= 16",
+    learned with the same chance test and enforced on the final rows.
   - Relabelling works for binary, multi-class and numeric targets. By default the target keeps
     the real amount of noise; --competition sharpens it (higher scores, less faithful).
   - Jitter on quasi-identifiers is opt-in (--jitter), since they depend on the data.
@@ -33,6 +35,7 @@ Usage (from the repo root):
     uv run python ours/anysynth.py data.csv --target y --holdout 0 --rows 10000 --seed 3
 """
 import argparse
+import hashlib
 import io
 import json
 import re
@@ -322,6 +325,110 @@ def swap_units(real, cols, links):
     return list(units.values())
 
 
+def find_category_rules(real, schema, cols, min_support=20, alpha=1e-3, max_levels=10):
+    """Rules tied to a category value, holding in every real row, for example
+         work_type = children  ->  ever_married = No        ("eq")
+         work_type = children  ->  age <= 16                ("le"; "ge" for a lower bound)
+    A is a category, a true/false column or a number with at most `max_levels` values; each level
+    needs `min_support` rows. As for find_rules, a rule is kept only if it would hold by chance with
+    probability below `alpha`: share(B = b) ** n for "eq", share(X <= bound) ** n for a bound.
+    Returns tuples (A, a, kind, B, value) on the encoded table."""
+    nunique = {c: real[c].nunique() for c in cols}
+    levelled = [c for c in cols if schema[c]["kind"] in ("category", "bool")
+                or (schema[c]["kind"] == "numeric" and 1 < nunique[c] <= max_levels)]
+    ranged = [c for c in cols if schema[c]["kind"] in ("numeric", "datetime") and nunique[c] > max_levels]
+    other = {c: schema[c]["levels"].index(OTHER) if OTHER in schema[c].get("levels", []) else None for c in cols}
+    rules = []
+    for a in levelled:
+        for lv, n_a in real[a].value_counts().items():
+            if n_a < min_support or lv == other[a]:
+                continue
+            g = real[real[a] == lv]
+            for b in levelled:
+                if b == a:
+                    continue
+                vals = g[b].dropna().unique()
+                n = g[b].notna().sum()
+                if len(vals) == 1 and n >= min_support and vals[0] != other[b]:
+                    share = (real[b].dropna() == vals[0]).mean()
+                    if share < 1 and n * np.log(share) <= np.log(alpha):
+                        rules.append((a, lv, "eq", b, vals[0]))
+            for x in ranged:
+                v, allv = g[x].dropna(), real[x].dropna()
+                if len(v) < min_support:
+                    continue
+                hi, lo = v.max(), v.min()
+                below, above = (allv <= hi).mean(), (allv >= lo).mean()
+                if hi < allv.max() and len(v) * np.log(below) <= np.log(alpha):
+                    rules.append((a, lv, "le", x, hi))
+                if lo > allv.min() and len(v) * np.log(above) <= np.log(alpha):
+                    rules.append((a, lv, "ge", x, lo))
+    return rules
+
+
+def _broken(syn, rule):
+    a, lv, kind, b, val = rule
+    with np.errstate(invalid="ignore"):
+        m = (syn[a] == lv).to_numpy()
+        x = syn[b].to_numpy(dtype=float)
+        if kind == "eq":
+            return m & ~np.isnan(x) & (x != val)
+        return m & ((x > val) if kind == "le" else (x < val))
+
+
+def repair_category_rules(syn, crules, rng=None):
+    """Implied values are set ("eq"); numbers outside the real range of their group are moved to
+    the nearest value seen in that group (the bound itself).
+
+    Mirror rules (CCU -> not CSRU, CSRU -> not CCU) are broken by the same rows. Such a row keeps
+    one of the two at random, in proportion to how common each is, so no value is always preferred
+    and the shares stay close to the real ones."""
+    syn = syn.copy()
+    rng = rng if rng is not None else np.random.default_rng(0)
+    eqs = [r for r in crules if r[2] == "eq"]
+    for rule in crules:
+        bad = _broken(syn, rule)
+        if not bad.any():
+            continue
+        a, lv, kind, b, val = rule
+        if kind == "eq":
+            for m in eqs:
+                if m[0] == b and m[3] == a:
+                    both = bad & _broken(syn, m)
+                    if both.any():
+                        wa, wb = (syn[a] == lv).mean(), (syn[b] == m[1]).mean()
+                        keep_b = both & (rng.random(len(syn)) < wb / (wa + wb))
+                        syn.loc[keep_b, a] = m[4]
+                        bad &= ~keep_b
+        syn.loc[bad, b] = val
+    return syn
+
+
+def category_violations(df, crules):
+    bad = np.zeros(len(df), dtype=bool)
+    for rule in crules:
+        bad |= _broken(df, rule)
+    return float(bad.mean()) if len(df) else 0.0
+
+
+def _show(schema, col, v):
+    """A stored value as the user wrote it (category label, True/False, date or number)."""
+    k = schema[col]["kind"]
+    if k == "category":
+        return str(schema[col]["levels"][int(v)])
+    if k == "bool":
+        return str(bool(v))
+    if k == "datetime":
+        return str(pd.Timestamp(int(v)))
+    return f"{v:g}"
+
+
+def describe_category_rule(schema, rule):
+    a, lv, kind, b, val = rule
+    sign = {"eq": "=", "le": "<=", "ge": ">="}[kind]
+    return f"if {a} = {_show(schema, a, lv)} then {b} {sign} {_show(schema, b, val)}"
+
+
 # ---------------------------------------------------------------------------
 # target-aware steps
 # ---------------------------------------------------------------------------
@@ -513,7 +620,7 @@ def _ratio_score(r):
     return float(min(r, 1 / r)) if r and r > 0 and np.isfinite(r) else 0.0
 
 
-def evaluate(train_f, hold_f, syn_f, schema, target, task, seed=0, qi_extra=(), n_boot=300):
+def evaluate(train_f, hold_f, syn_f, schema, target, task, seed=0, qi_extra=(), n_boot=300, progress=None):
     """Score the synthetic table, and two references scored the same way:
       real   the training rows themselves, i.e. what real data gets (the ceiling)
       floor  every training column shuffled on its own: right distributions, no relationships
@@ -522,16 +629,20 @@ def evaluate(train_f, hold_f, syn_f, schema, target, task, seed=0, qi_extra=(), 
     rng = np.random.default_rng(seed)
     cols = list(train_f.columns)
     floor_f = train_f.apply(lambda c: pd.Series(rng.permutation(c.to_numpy()))).iloc[:len(syn_f)]
+    step = progress or (lambda f: None)
     fid_train, parts_train = _fidelity(train_f, syn_f, schema)
+    step(0.15)
     rep["fidelity_train"] = fid_train
     if hold_f is None or not len(hold_f):
         rep.update(fidelity=fid_train, fidelity_parts=parts_train, fidelity_basis="training rows")
         return rep
     fid, parts = _fidelity(hold_f, syn_f, schema)
+    step(0.3)
     rep.update(fidelity=fid, fidelity_parts=parts, fidelity_basis="unseen rows",
                fidelity_real=_fidelity(hold_f, train_f, schema)[0],
                fidelity_floor=_fidelity(hold_f, floor_f, schema)[0])
 
+    step(0.55)
     if target:
         feats = [c for c in cols if c != target]
         ht = hold_f[hold_f[target].notna()].reset_index(drop=True)
@@ -564,19 +675,24 @@ def evaluate(train_f, hold_f, syn_f, schema, target, task, seed=0, qi_extra=(), 
             rep["utility_floor_ratio"] = float(sc["floor"] / sc["real"])
             rep["utility_floor"] = _ratio_score(sc["floor"] / sc["real"])
 
+    step(0.7)
     groups = {"all columns": cols}
     qi = [c for c in quasi_identifiers(cols, qi_extra) if c != target]
     if 2 <= len(qi) < len(cols):
         groups["quasi-identifiers"] = qi
     rep["privacy"], rep["privacy_groups"], rep["exact_copies"] = _privacy(train_f, hold_f, syn_f, schema, groups, rng)
     rep["closer_to_train"] = rep["privacy_groups"]["all columns"]["closer"]
+    step(0.9)
     rep["privacy_floor"] = _privacy(train_f, hold_f, floor_f, schema, groups, rng)[0]
+    step(1.0)
 
     has_u = "utility" in rep  # no target, or a target even real data cannot predict: two parts only
     rep["overall"] = 100 * float(np.mean(([rep["utility"]] if has_u else []) + [rep["fidelity"], rep["privacy"]]))
     rep["overall_real"] = 100 * float(np.mean(([1.0] if has_u else []) + [rep["fidelity_real"], 1.0]))
     rep["overall_floor"] = 100 * float(np.mean(([rep["utility_floor"]] if has_u else [])
                                                + [rep["fidelity_floor"], rep["privacy_floor"]]))
+    # Copies of the training rows: as useful and faithful as real data, but no privacy at all.
+    rep["overall_copy"] = 100 * float(np.mean(([1.0] if has_u else []) + [rep["fidelity_real"], 0.0]))
     return rep
 
 
@@ -595,23 +711,32 @@ def honesty_warnings(rep, temperature):
     if "utility_ratio" in rep:
         lo, hi = rep["utility_interval"]
         if lo > 1:
-            w.append(f"A model trained on the synthetic data scores {rep['utility_ratio']:.2f}x the real-data "
-                     f"model on unseen rows: the synthetic data makes '{target}' look more predictable than it is.")
+            w.append(f"A model trained on the synthetic data performs at {rep['utility_ratio']:.0%} of one trained "
+                     f"on real data: the synthetic data makes '{target}' look more predictable than it is.")
         elif hi < 1:
-            w.append(f"A model trained on the synthetic data reaches only {rep['utility_ratio']:.2f}x the "
-                     f"real-data model: part of the link between the columns and '{target}' is lost.")
+            w.append(f"A model trained on the synthetic data performs at only {rep['utility_ratio']:.0%} of one "
+                     f"trained on real data: part of the link between the columns and '{target}' is lost.")
         npos = rep.get("test_positives")
         if npos is not None and npos < 20:
             w.append(f"Only {npos} positive cases among the test rows: the utility score is close to meaningless.")
         elif hi - lo > 0.3:
             few = f" (only {npos} positive cases among the test rows)" if npos is not None else ""
-            w.append(f"The utility ratio is uncertain{few}: it could be anywhere from {lo:.2f}x to {hi:.2f}x.")
+            w.append(f"The utility result is uncertain{few}: a model trained on this data could perform anywhere "
+                     f"from {lo:.0%} to {hi:.0%} of one trained on real data.")
     elif target and rep.get("holdout_rows") and rep.get("utility_real", 1) <= 0:
         w.append(f"Even the real data cannot predict '{target}' on held-out rows, so utility is not scored.")
-    if "overall_real" in rep and rep["overall_real"] - rep["overall_floor"] < 10:
-        w.append(f"On this table even shuffled columns score close to real data ({rep['overall_floor']:.1f} vs "
-                 f"{rep['overall_real']:.1f}), so these tests can hardly tell good synthetic data from bad.")
     return w
+
+
+def notes(rep):
+    """Neutral context for the reader (not problems with the synthetic data)."""
+    out = []
+    if "fidelity_real" in rep and rep["fidelity_real"] - rep["fidelity_floor"] < 0.1:
+        out.append(f"Most of the information in this table sits in the individual columns rather than in the "
+                   f"links between them: shuffled columns already reach a fidelity of {rep['fidelity_floor']:.3f}, "
+                   f"against {rep['fidelity_real']:.3f} for real data. Fidelity therefore mainly checks the "
+                   "distribution of each column.")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -623,7 +748,7 @@ COMPETITION_TEMPERATURE = 0.3  # sharper labels: higher hackathon scores, less f
 
 def synthesize(df, target=None, seed=0, rows=None, holdout=0.2, id_cols=(), jitter_cols=(),
                jitter=0.25, min_leaf=10, corr_iters=10, stat_iters=None, temperature=1.0,
-               rules=True, report=True, log=print):
+               rules=True, report=True, log=print, progress=None):
     """Return (synthetic DataFrame, report dict). df is the uploaded table, unchanged.
 
     temperature 1.0 redraws the target with the real amount of noise (faithful). Lower values
@@ -659,11 +784,15 @@ def synthesize(df, target=None, seed=0, rows=None, holdout=0.2, id_cols=(), jitt
     numeric = [c for c in cols if kinds[c] in ("numeric", "datetime") and c != target]
     cats = {c for c in cols if kinds[c] == "category"}
     log(f"{len(df)} rows x {len(df.columns)} columns; fitting on {len(train)}, holding out {len(hold)}")
+    tick = progress or (lambda f, label: None)
+    part = lambda lo, hi, label: (lambda f: tick(lo + (hi - lo) * f, label))  # share of the whole run
+    tick(0.01, "Preparing")
 
     # 1. sequential CART
     order = column_order(train, target, task, cols)
     syn = S.cart_synthesize(train, n, order, rng, min_leaf=min_leaf, label_first=False, seed=seed,
-                            cat_cols=cats | ({target} if task in ("binary", "multiclass") else set()))
+                            cat_cols=cats | ({target} if task in ("binary", "multiclass") else set()),
+                            progress=part(0.02, 0.12, "Building rows column by column"))
     syn = syn[cols]
     log(f"CART done ({time.time() - t0:.0f}s)")
     # 2. opt-in jitter of quasi-identifiers
@@ -672,10 +801,18 @@ def synthesize(df, target=None, seed=0, rows=None, holdout=0.2, id_cols=(), jitt
             q75, q25 = np.nanpercentile(train[c], [75, 25])
             syn[c] = syn[c] + rng.normal(0, jitter * (q75 - q25), n)
     # 3. correlation restoration and 4. marginal matching (ordered columns only)
+    # Columns tied by an "if A then B" rule (e.g. CCU, CSRU, SICU: at most one is true) come out of
+    # CART consistent; the polishing steps below keep them together instead of moving each alone.
+    feats = [c for c in cols if c != target]
+    crules = find_category_rules(train, schema, feats) if rules else []
+    eq_links = [(r[0], r[3]) for r in crules if r[2] == "eq"]
+    linked = {c for pair in eq_links for c in pair}
     varying = [c for c in ordered if train[c].nunique() > 1 and train[c].notna().sum() >= 3]
     if corr_iters and len(varying) > 1:
-        syn = S.restore_correlations(syn, train, varying, rng, 1.0, corr_iters)
-    syn = S.match_marginals(syn, train, ordered, rng)
+        syn = S.restore_correlations(syn, train, varying, rng, 1.0, corr_iters, fixed=linked,
+                                     progress=part(0.12, 0.34, "Restoring correlations"))
+    tick(0.34, "Learning and enforcing rules")
+    syn = S.match_marginals(syn, train, [c for c in ordered if c not in linked], rng)
     # 5. learned consistency rules
     found, equal = find_rules(train, numeric) if rules and len(numeric) > 1 else ([], [])
     before = rule_violations(syn, found)
@@ -683,15 +820,26 @@ def synthesize(df, target=None, seed=0, rows=None, holdout=0.2, id_cols=(), jitt
     log(f"{len(found)} rules ({len(reduce_rules(found))} after removing implied ones); "
         f"{before:.1%} of rows broke one before repair")
     # 6. statistic matching
-    feats = [c for c in cols if c != target]
-    units = swap_units(train, feats, found + equal)
+    units = swap_units(train, feats, found + equal + eq_links)
     iters = stat_iters if stat_iters is not None else int(min(3_000_000, 12 * n * len(units)))
     if iters and len(units) > 1 and len(feats) <= 300:
         from statmatch import match_statistics
-        syn = match_statistics(syn, train, feats, iters, seed, units=units, corr_cols=ordered)
+        syn = match_statistics(syn, train, feats, iters, seed, units=units, corr_cols=ordered,
+                               progress=part(0.36, 0.8, "Polishing: matching correlations and dependencies"))
         log(f"statistic matching: {iters:,} swap attempts over {len(units)} blocks ({time.time() - t0:.0f}s)")
-    # 7. relabelling
+    tick(0.8, "Enforcing category rules")
+    # 7. category rules ("if work_type = children then age <= 16"), repaired last so nothing undoes them.
+    #    Fixing one rule type can touch the other, so both are repaired until neither is broken.
+    cat_before = category_violations(syn, crules)
+    for _ in range(5):
+        syn = repair_category_rules(syn, crules, rng)
+        syn = repair_rules(syn, found, equal)
+        if not category_violations(syn, crules) and not rule_violations(syn, found):
+            break
+    log(f"{len(crules)} category rules; {cat_before:.1%} of rows broke one before repair")
+    # 8. relabelling (the target is in no rule, so this cannot break one)
     if target and temperature is not None and temperature >= 0:
+        tick(0.81, f"Redrawing '{target}'")
         syn = relabel_target(syn, train, target, task, rng, temperature, seed)
     out = decode(syn, schema, df)
 
@@ -700,14 +848,96 @@ def synthesize(df, target=None, seed=0, rows=None, holdout=0.2, id_cols=(), jitt
                columns={c: {k: v for k, v in i.items() if k != "levels"} for c, i in schema.items()},
                rules=[f"{a} <= {b}" for a, b in reduce_rules(found)] + [f"{a} == {b}" for a, b in equal],
                rule_violations_before_repair=before, rule_violations=rule_violations(syn, found),
+               category_rules=[describe_category_rule(schema, r) for r in crules],
+               category_violations_before_repair=cat_before, category_violations=category_violations(syn, crules),
                swap_blocks=len(units))
     if report:
         log("scoring (synthetic data, plus real and shuffled data as references) ...")
         rep.update(evaluate(train, hold if len(hold) else None, syn, schema, target, task, seed,
-                            qi_extra=tuple(jitter_cols)))
+                            qi_extra=tuple(jitter_cols),
+                            progress=part(0.82, 1.0, "Scoring against real and shuffled data")))
     rep["warnings"] = honesty_warnings(rep, temperature)
+    rep["notes"] = notes(rep)
+    tick(1.0, "Done")
     rep["seconds"] = time.time() - t0
     return out, rep
+
+
+# ---------------------------------------------------------------------------
+# saved results: the same table with the same settings loads instantly
+# ---------------------------------------------------------------------------
+
+HERE = Path(__file__).resolve().parent
+CODE_FILES = [HERE / "anysynth.py", HERE / "statmatch.py", HERE / "synth.py",
+              HERE.parent / "src/hackathon_synth_data_2026/fidelity.py"]
+
+
+def code_version():
+    """Fingerprint of the code that makes and scores the data; a code change invalidates saved results.
+    Comments, docstrings and formatting are ignored (the parsed code is hashed), so editing them does not."""
+    import ast
+    h = hashlib.sha256()
+    for f in CODE_FILES:
+        if not f.exists():
+            continue
+        tree = ast.parse(f.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            body = getattr(node, "body", None)
+            if (isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef)) and body
+                    and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                node.body = body[1:] or [ast.Pass()]
+        h.update(ast.dump(tree).encode())
+    return h.hexdigest()[:12]
+
+
+def _plain(v):
+    """numpy values to plain Python, so the report can be stored as JSON."""
+    if isinstance(v, dict):
+        return {str(k): _plain(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_plain(x) for x in v]
+    if isinstance(v, np.generic):
+        return v.item()
+    return v
+
+
+def cached_synthesize(df, data_hash, target=None, seed=0, rows=None, holdout=0.2, id_cols=(), jitter_cols=(),
+                      corr_iters=10, stat_iters=None, temperature=1.0, cache_dirs=(), write_dir=None,
+                      refresh=False, log=print, progress=None):
+    """synthesize(), but a finished result is saved and reused for the same file, settings and code.
+    Returns (synthetic DataFrame, report, loaded_from_cache)."""
+    opts = dict(target=target, seed=int(seed), rows=int(rows) if rows else None, holdout=float(holdout),
+                id_cols=sorted(id_cols), jitter_cols=sorted(jitter_cols), corr_iters=int(corr_iters),
+                stat_iters=stat_iters, temperature=temperature)
+    code = code_version()
+    key = hashlib.sha256(json.dumps(dict(data=data_hash, opts=opts, code=code),
+                                    sort_keys=True).encode()).hexdigest()[:20]
+    if not refresh:
+        for d in cache_dirs:
+            p = Path(d) / key
+            if (p / "synthetic.parquet").exists() and (p / "report.json").exists():
+                rep = json.loads((p / "report.json").read_text())
+                return pd.read_parquet(p / "synthetic.parquet"), rep, True
+        # Same file and settings saved by an earlier version of the code? Say why it runs again.
+        for d in cache_dirs:
+            for f in Path(d).glob("*/report.json") if Path(d).exists() else []:
+                old = json.loads(f.read_text())
+                if old.get("data_hash") == data_hash and old.get("options") == _plain(opts) and old.get("code") != code:
+                    (log or (lambda *a: None))(
+                        f"A saved result for these settings exists from an earlier version of the generator "
+                        f"(made {old.get('saved_at')}, it took {old.get('seconds', 0):.0f}s). The code has changed "
+                        "since, so it runs again; the new result is saved for next time.")
+                    break
+    syn, rep = synthesize(df, log=log, progress=progress, **opts)
+    rep["saved_at"] = time.strftime("%Y-%m-%d %H:%M")
+    if write_dir:
+        p = Path(write_dir) / key
+        p.mkdir(parents=True, exist_ok=True)
+        syn.to_parquet(p / "synthetic.parquet", index=False)
+        (p / "report.json").write_text(json.dumps(_plain(dict(rep, options=opts, data_hash=data_hash, code=code)),
+                                                  indent=1))
+    return syn, rep, False
 
 
 def summary(rep):
@@ -716,12 +946,13 @@ def summary(rep):
     if "overall" in rep:
         have = [k for k in ("utility", "fidelity", "privacy") if k in rep]
         lines.append(f"overall {rep['overall']:.1f} / 100  (mean of {', '.join(have)}); on the same tests real data "
-                     f"scores {rep['overall_real']:.1f} and shuffled columns {rep['overall_floor']:.1f}")
+                     f"scores {rep['overall_real']:.1f}, shuffled columns (useless) {rep['overall_floor']:.1f} and "
+                     f"copies of the training rows (not private) {rep['overall_copy']:.1f}")
     if "utility" in rep:
         lo, hi = rep["utility_interval"]
-        lines.append(f"  utility   {rep['utility']:.3f}  a model trained on synthetic data reaches "
-                     f"{rep['utility_ratio']:.2f}x the real-data model (90% range {lo:.2f}-{hi:.2f}x; "
-                     f"shuffled {rep['utility_floor_ratio']:.2f}x); {rep['utility_metric']}: "
+        lines.append(f"  utility   {rep['utility']:.3f}  a model trained on synthetic data performs at "
+                     f"{rep['utility_ratio']:.0%} of one trained on real data (90% range {lo:.0%}-{hi:.0%}; "
+                     f"shuffled {rep['utility_floor_ratio']:.0%}); {rep['utility_metric']}: "
                      f"{rep['utility_synthetic']:.3f} vs {rep['utility_real']:.3f}")
     if "fidelity" in rep:
         parts = ", ".join(f"{k} {v:.3f}" for k, v in rep["fidelity_parts"].items())
@@ -737,14 +968,23 @@ def summary(rep):
                      f"{groups} (new real patients: 50%); exact copies {rep['exact_copies']:.1%}")
     for w in rep.get("warnings", []):
         lines.append(f"! {w}")
+    for nt in rep.get("notes", []):
+        lines.append(f"note: {nt}")
     kinds = pd.Series({c: i["kind"] for c, i in rep["columns"].items()}).value_counts()
     lines.append("columns: " + ", ".join(f"{v} {k}" for k, v in kinds.items()))
-    lines.append(f"rules learned: {len(rep['rules'])}; rows breaking one: "
+    lines.append(f"order rules learned (A <= B): {len(rep['rules'])}; rows breaking one: "
                  f"{rep['rule_violations_before_repair']:.1%} before repair, {rep['rule_violations']:.1%} after")
-    for r in rep["rules"][:8]:
+    for r in rep["rules"][:6]:
         lines.append(f"  {r}")
-    if len(rep["rules"]) > 8:
-        lines.append(f"  ... {len(rep['rules']) - 8} more in the report file")
+    if len(rep["rules"]) > 6:
+        lines.append(f"  ... {len(rep['rules']) - 6} more in the report file")
+    crules = rep.get("category_rules", [])
+    lines.append(f"category rules learned (if A = a then ...): {len(crules)}; rows breaking one: "
+                 f"{rep['category_violations_before_repair']:.1%} before repair, {rep['category_violations']:.1%} after")
+    for r in crules[:6]:
+        lines.append(f"  {r}")
+    if len(crules) > 6:
+        lines.append(f"  ... {len(crules) - 6} more in the report file")
     pooled = [c for c, i in rep["columns"].items() if i.get("pooled")]
     if pooled:
         lines.append(f"rare categories pooled into '{OTHER}': {', '.join(pooled)}")
@@ -774,17 +1014,25 @@ def main():
     ap.add_argument("--stat-iters", type=int, help="statistic-matching swap attempts (default scales with size)")
     ap.add_argument("--fast", action="store_true", help="fewer passes: about 3x quicker, slightly lower fidelity")
     ap.add_argument("--no-report", action="store_true")
+    ap.add_argument("--cache", metavar="DIR", help="save the result in DIR and reuse it for the same file, settings "
+                    "and code (ours/example_cache holds the upload page's pre-computed ICU example)")
     args = ap.parse_args()
 
     split = lambda s: [c.strip() for c in s.split(",") if c.strip()]
     df = read_table(args.data)
-    syn, rep = synthesize(df, target=args.target, seed=args.seed, rows=args.rows, holdout=args.holdout,
-                          id_cols=split(args.id), jitter_cols=split(args.jitter), jitter=args.jitter_size,
-                          temperature=COMPETITION_TEMPERATURE if args.competition
-                          else None if args.temperature < 0 else args.temperature,
-                          corr_iters=3 if args.fast else 10,
-                          stat_iters=300_000 if args.fast and args.stat_iters is None else args.stat_iters,
-                          report=not args.no_report)
+    opts = dict(target=args.target, seed=args.seed, rows=args.rows, holdout=args.holdout,
+                id_cols=split(args.id), jitter_cols=split(args.jitter),
+                temperature=COMPETITION_TEMPERATURE if args.competition
+                else None if args.temperature < 0 else args.temperature,
+                corr_iters=3 if args.fast else 10,
+                stat_iters=300_000 if args.fast and args.stat_iters is None else args.stat_iters)
+    if args.cache:
+        data_hash = hashlib.sha256(Path(args.data).read_bytes()).hexdigest()
+        syn, rep, saved = cached_synthesize(df, data_hash, cache_dirs=[args.cache], write_dir=args.cache, **opts)
+        if saved:
+            print(f"loaded a saved result from {args.cache} (made {rep.get('saved_at')})")
+    else:
+        syn, rep = synthesize(df, jitter=args.jitter_size, report=not args.no_report, **opts)
     out = Path(args.out or Path(args.data).with_name(Path(args.data).stem + "_synthetic.csv"))
     write_table(syn, out)
     report_path = out.with_suffix(".report.json")

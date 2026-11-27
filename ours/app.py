@@ -3,9 +3,12 @@
 Run from the repo root (Streamlit is fetched on the fly; the project lockfile is untouched):
     uv run --with streamlit --with openpyxl streamlit run ours/app.py
 """
+import hashlib
+import importlib
 import io
 import json
 import sys
+import time
 from pathlib import Path
 
 import altair as alt
@@ -14,15 +17,31 @@ import pandas as pd
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import synth  # noqa: E402
+import statmatch  # noqa: E402
 import anysynth as A  # noqa: E402
 
+# Streamlit re-runs this page on every click but keeps imported modules from its start. Reload our
+# generator modules when one of their files has changed, so an edited generator is always the one used.
+_stamp = tuple(Path(m.__file__).stat().st_mtime for m in (synth, statmatch, A))
+if getattr(A, "_loaded_stamp", None) != _stamp:
+    for _m in (synth, statmatch, A):  # dependencies first
+        importlib.reload(_m)
+    A._loaded_stamp = _stamp
+
 EXAMPLE = Path(__file__).resolve().parents[1] / "data/real_train.parquet"
+EXAMPLE_CACHE = Path(__file__).resolve().parent / "example_cache"  # pre-computed, shipped with the repo
+LOCAL_CACHE = Path(__file__).resolve().parents[1] / "results/app_cache"  # results made on this machine
 
 st.set_page_config(page_title="Synthetic data generator", page_icon="🧬", layout="wide")
 
-# Categorical slots 1-2 of the reference palette (light / dark steps).
+# Categorical slots 1-2 of the reference palette (light / dark steps): real = blue, synthetic = orange.
 DARK = getattr(getattr(st.context, "theme", None), "type", "light") == "dark"
 REAL_C, SYN_C = ("#338ced", "#e76624") if DARK else ("#257de0", "#f47230")
+TEXT_C = "#efefef" if DARK else "#191919"
+SURFACE_C = "#0e1117" if DARK else "#ffffff"
+# Diverging pair for "synthetic minus real": blue = weaker in synthetic, red = stronger, grey = equal.
+DIV_RANGE = ["#338ced", "#383838", "#eb6263"] if DARK else ["#1b64be", "#efefef", "#ec4647"]
 
 
 @st.cache_data(show_spinner=False)
@@ -97,6 +116,102 @@ def column_scores(real, syn, kinds):
     return pd.DataFrame(out).sort_values("similarity")
 
 
+SCALE_KINDS = ["ours", "best achievable"]
+
+
+def score_scale(rep):
+    """One row per score: ours next to the best score a synthetic table can honestly reach on that test,
+    on a 0-1 scale (overall / 100). The best is: as useful as real data (utility 1), as close to the real
+    rows as a fresh sample of real rows (fidelity), and no sign of copying (privacy 1)."""
+    rows = []
+
+    def add(metric, kind, value, shown):
+        rows.append(dict(metric=metric, kind=kind, value=float(value), shown=shown))
+
+    if "overall" in rep:
+        add("Overall", "ours", rep["overall"] / 100, f"{rep['overall']:.1f}")
+        add("Overall", "best achievable", rep["overall_real"] / 100, f"{rep['overall_real']:.1f}")
+    if "utility" in rep:
+        add("Utility", "ours", rep["utility"], f"{rep['utility']:.3f}")
+        add("Utility", "best achievable", 1.0, "1.000 (as useful as real data)")
+    if "fidelity_real" in rep:
+        add("Fidelity", "ours", rep["fidelity"], f"{rep['fidelity']:.3f}")
+        add("Fidelity", "best achievable", rep["fidelity_real"],
+            f"{rep['fidelity_real']:.3f} (what a fresh sample of real rows scores)")
+    if "privacy" in rep:
+        add("Privacy", "ours", rep["privacy"], f"{rep['privacy']:.3f}")
+        add("Privacy", "best achievable", 1.0, "1.000 (no sign of copying the training rows)")
+    return pd.DataFrame(rows)
+
+
+def score_scale_chart(d):
+    order = [m for m in ("Overall", "Utility", "Fidelity", "Privacy") if m in set(d.metric)]
+    y = alt.Y("metric:N", sort=order, title=None, axis=alt.Axis(domain=False, ticks=False, labelFontSize=13,
+                                                                labelPadding=10))
+    x = alt.X("value:Q", scale=alt.Scale(domain=[0, 1]), title=None,
+              axis=alt.Axis(values=[0, 0.25, 0.5, 0.75, 1], format=".2f", grid=False))
+    color = alt.Color("kind:N", scale=alt.Scale(domain=SCALE_KINDS, range=[SYN_C, REAL_C]),
+                      legend=alt.Legend(title=None, orient="top", symbolType="circle"))
+    tip = [alt.Tooltip("metric:N"), alt.Tooltip("kind:N", title="table"), alt.Tooltip("shown:N", title="score")]
+    track = alt.Chart(pd.DataFrame({"metric": order, "lo": 0.0, "hi": 1.0})).mark_rule(
+        strokeWidth=8, opacity=0.12, color=TEXT_C, tooltip=False,  # background only: no hover box
+    ).encode(y=y, x=alt.X("lo:Q", scale=alt.Scale(domain=[0, 1])), x2="hi:Q")
+    refs = alt.Chart(d).transform_filter(alt.datum.kind != "ours").mark_tick(thickness=4, size=40).encode(
+        y=y, x=x, color=color, tooltip=tip)
+    ours = alt.Chart(d).transform_filter(alt.datum.kind == "ours")
+    dot = ours.mark_point(filled=True, size=170, opacity=1, stroke=SURFACE_C, strokeWidth=2).encode(
+        y=y, x=x, color=color, tooltip=tip)
+    label = ours.mark_text(dy=-31, fontWeight="bold", fontSize=13, color=TEXT_C).encode(
+        y=y, x=x, text="shown:N", tooltip=tip)
+    return (track + refs + dot + label).properties(height=76 * len(order))
+
+
+def numeric_frame(f, cols, kinds):
+    """Numbers, dates (as time stamps) and true/false (as 0/1) for rank correlations."""
+    out = {}
+    for c in cols:
+        if kinds[c] == "datetime":
+            v = pd.to_datetime(f[c], errors="coerce", format="mixed")
+            if getattr(v.dt, "tz", None) is not None:
+                v = v.dt.tz_localize(None)
+            out[c] = (v - pd.Timestamp("1970-01-01")).dt.total_seconds()  # missing dates stay missing
+        elif kinds[c] == "bool":
+            out[c] = f[c].map({True: 1.0, False: 0.0, "True": 1.0, "False": 0.0})
+        else:
+            out[c] = pd.to_numeric(f[c], errors="coerce")
+    return pd.DataFrame(out).astype(float)
+
+
+def heatmap_chart(cr, cs, show):
+    cells = [dict(a=a, b=b, real=cr.loc[a, b], synthetic=cs.loc[a, b], diff=cs.loc[a, b] - cr.loc[a, b])
+             for a in show for b in show if a != b]
+    d = pd.DataFrame(cells).dropna()
+    return alt.Chart(d).mark_rect(stroke=SURFACE_C, strokeWidth=2).encode(
+        x=alt.X("a:N", sort=show, title=None, axis=alt.Axis(labelAngle=-45, labelLimit=140)),
+        y=alt.Y("b:N", sort=show, title=None, axis=alt.Axis(labelLimit=140)),
+        color=alt.Color("diff:Q", title="synthetic − real",
+                        scale=alt.Scale(domain=[-0.5, 0, 0.5], range=DIV_RANGE, clamp=True)),
+        tooltip=[alt.Tooltip("a:N", title="column"), alt.Tooltip("b:N", title="with"),
+                 alt.Tooltip("real:Q", format=".2f", title="real r"),
+                 alt.Tooltip("synthetic:Q", format=".2f", title="synthetic r"),
+                 alt.Tooltip("diff:Q", format="+.2f", title="difference")],
+    ).properties(height=max(300, 22 * len(show)))
+
+
+def scatter_chart(R, S, x, y, n=1500, seed=0):
+    parts = []
+    for name, f, colr in (("Real", R, REAL_C), ("Synthetic", S, SYN_C)):
+        pts = f[[x, y]].dropna()
+        pts = pts.sample(min(n, len(pts)), random_state=seed) if len(pts) else pts
+        r = f[[x, y]].corr("spearman").iloc[0, 1]
+        parts.append(alt.Chart(pts).mark_circle(size=22, opacity=0.4, color=colr).encode(
+            x=alt.X(f"{x}:Q", scale=alt.Scale(zero=False), title=x),
+            y=alt.Y(f"{y}:Q", scale=alt.Scale(zero=False), title=y),
+            tooltip=[alt.Tooltip(f"{x}:Q"), alt.Tooltip(f"{y}:Q")],
+        ).properties(title=f"{name} (rank correlation {r:.2f})", height=340))
+    return alt.hconcat(*parts).resolve_scale(x="shared", y="shared")
+
+
 # ---------------------------------------------------------------------------
 
 st.title("Synthetic data generator")
@@ -115,7 +230,10 @@ with st.sidebar:
         st.info("CSV, TSV, Parquet, Excel or JSON. One row per record.")
         st.stop()
     df = load(data, name)
-    target = st.selectbox("Column to predict (optional)", ["(none)"] + list(df.columns),
+    data_hash = hashlib.sha256(data).hexdigest()
+    choices = ["(none)"] + list(df.columns)
+    preset = choices.index("mortality") if name == EXAMPLE.name and "mortality" in choices else 0
+    target = st.selectbox("Column to predict (optional)", choices, index=preset,
                           help="Used to keep the link between features and this outcome, and to measure utility.")
     target = None if target == "(none)" else target
     with st.expander("Options"):
@@ -133,24 +251,43 @@ with st.sidebar:
             help=f"Redraws the column to predict with less noise than the real data (temperature "
                  f"{A.COMPETITION_TEMPERATURE}), as we did for the hackathon. Models trained on the result "
                  "look more accurate than they would on real data, so leave it off for real use.")
+        refresh = st.toggle("Ignore saved results", help="Every finished result is saved. The same file with the "
+                            "same settings then loads instantly instead of running again. Turn this on to run "
+                            "again anyway.")
     go = st.button("Generate", type="primary", width="stretch", key="generate")
 
 st.subheader(f"{name}: {len(df):,} rows × {len(df.columns)} columns")
 st.dataframe(df.head(50), width="stretch", height=220)
 
-key = (name, len(df), target, seed, rows, holdout, tuple(ids), tuple(jitter), fast, competition)
+key = (data_hash, target, seed, rows, holdout, tuple(ids), tuple(jitter), fast, competition)
 if go:
     with st.status("Generating ...", expanded=True) as status:
+        bar = st.progress(0.0, text="Starting ...")
+        started = time.time()
+
+        def on_progress(frac, label):
+            frac = min(max(frac, 0.0), 1.0)
+            spent = time.time() - started
+            left = f" · about {spent / frac * (1 - frac):.0f}s left" if 0.05 < frac < 1 else ""
+            bar.progress(frac, text=f"{label} · {frac:.0%}{left}")
+
         try:
-            syn, rep = A.synthesize(df, target=target, seed=int(seed), rows=int(rows) or None, holdout=holdout,
-                                    id_cols=ids, jitter_cols=jitter, corr_iters=3 if fast else 10,
-                                    stat_iters=300_000 if fast else None, log=st.write,
-                                    temperature=A.COMPETITION_TEMPERATURE if competition and target else 1.0)
+            syn, rep, saved = A.cached_synthesize(
+                df, data_hash, target=target, seed=seed, rows=rows or None, holdout=holdout, id_cols=ids,
+                jitter_cols=jitter, corr_iters=3 if fast else 10, stat_iters=300_000 if fast else None,
+                temperature=A.COMPETITION_TEMPERATURE if competition and target else 1.0,
+                cache_dirs=[EXAMPLE_CACHE, LOCAL_CACHE], write_dir=LOCAL_CACHE, refresh=refresh, log=st.write,
+                progress=on_progress)
         except Exception as exc:  # show the reason, keep the page usable
             status.update(label="Failed", state="error")
             st.exception(exc)
             st.stop()
-        status.update(label=f"Done in {rep['seconds']:.0f}s", state="complete", expanded=False)
+        if saved:
+            status.update(label=f"Loaded a saved result (made {rep.get('saved_at', 'earlier')}, it took "
+                                f"{rep['seconds']:.0f}s then)", state="complete", expanded=False)
+        else:
+            status.update(label=f"Done in {rep['seconds']:.0f}s. Saved: the same settings load instantly next time.",
+                          state="complete", expanded=False)
     st.session_state["result"] = (key, syn, rep)
 
 if "result" not in st.session_state or st.session_state["result"][0] != key:
@@ -159,22 +296,24 @@ if "result" not in st.session_state or st.session_state["result"][0] != key:
 _, syn, rep = st.session_state["result"]
 
 # --- scores -----------------------------------------------------------------
-# Every score is shown next to what real data and shuffled columns get on the same test.
+# Every score is shown next to what real data gets on the same test.
 cols = st.columns(4)
 if "overall" in rep:
     cols[0].metric("Overall", f"{rep['overall']:.1f} / 100",
-                   help="Mean of the scores to the right. The scale does not start at 0: data with every column "
-                        "shuffled (right distributions, no relationships) already scores about 65.")
-    cols[0].caption(f"Real data: **{rep['overall_real']:.1f}** · shuffled columns: {rep['overall_floor']:.1f}")
+                   help="Mean of the scores to the right. Compare it with the best achievable value, not with 100: "
+                        "a synthetic table that is as useful as real data, as close to the real rows as a fresh "
+                        "sample of real rows, and shows no sign of copying.")
+    cols[0].caption(f"Best achievable: **{rep['overall_real']:.1f}**")
 if "utility" in rep:
     lo, hi = rep["utility_interval"]
-    cols[1].metric("Utility", f"{rep['utility_ratio']:.2f}× real",
-                   help=f"A model trained on the synthetic rows vs the same model trained on the real rows, both "
-                        f"tested on held-out real rows ({rep['utility_metric']}: {rep['utility_synthetic']:.3f} vs "
-                        f"{rep['utility_real']:.3f}). 1.00× is the goal. Above 1 means the synthetic data makes the "
-                        "outcome look more predictable than it is, which counts against it like a shortfall.")
-    cols[1].caption(f"Score {rep['utility']:.3f} · 90% range {lo:.2f}–{hi:.2f}× · "
-                    f"shuffled columns: {rep['utility_floor_ratio']:.2f}×")
+    cols[1].metric("Utility", f"{rep['utility']:.3f}",
+                   help=f"The same model is trained once on the synthetic rows and once on the real rows, and both "
+                        f"are tested on real rows the generator never saw ({rep['utility_metric']}: "
+                        f"{rep['utility_synthetic']:.3f} vs {rep['utility_real']:.3f}). 100% of the real-data model "
+                        "scores 1.000. Above 100% means the synthetic data makes the outcome look more predictable "
+                        "than it is, so it counts against the score like a shortfall.")
+    cols[1].caption(f"A model trained on this data performs at **{rep['utility_ratio']:.0%}** of one trained on real "
+                    f"data (could be {lo:.0%}–{hi:.0%})")
 elif target and "privacy" in rep:
     cols[1].caption("Utility not scored: even the real data cannot predict this column.")
 elif not target:
@@ -182,37 +321,57 @@ elif not target:
 basis = rep["fidelity_basis"]
 cols[2].metric("Fidelity", f"{rep['fidelity']:.3f}",
                help="The hackathon's fidelity metric (distributions, rank correlations, mutual information, missing "
-                    f"rates), measured against {basis}. Rows the generator never saw give the honest number; "
-                    "against its own training rows it looks better than it is.")
+                    f"rates), measured against {basis}. Rows the generator never saw give the honest number. Against "
+                    f"the rows it learned from it would read {rep['fidelity_train']:.3f}, which flatters it.")
 if basis == "unseen rows":
-    cols[2].caption(f"On unseen rows. Real data: **{rep['fidelity_real']:.3f}** · shuffled: "
-                    f"{rep['fidelity_floor']:.3f} · on training rows: {rep['fidelity_train']:.3f}")
+    cols[2].caption(f"On rows the generator never saw · best achievable: **{rep['fidelity_real']:.3f}** "
+                    "(a fresh sample of real rows)")
 else:
     cols[2].caption("On the rows it learned from, which flatters it.")
 if "privacy" in rep:
     groups = " · ".join(f"{n}: {g['closer']:.0%}" for n, g in rep["privacy_groups"].items())
     cols[3].metric("Privacy", f"{rep['privacy']:.3f}",
-                   help="Share of synthetic rows that sit closer to a row the generator saw than to a real row it "
-                        "never saw, tested on all columns and on quasi-identifiers such as age and gender; the "
-                        "worse test counts. New real patients give 50% (score 1.000); copies give 100% (score 0). "
-                        f"Exact copies of training rows: {rep['exact_copies']:.1%}.")
-    cols[3].caption(f"Closer to training: {groups} · new real patients: 50%")
+                   help="Do the synthetic rows copy, or sit unusually close to, the real rows the generator learned "
+                        "from? For each synthetic row we check whether it is closer to a training row than to a real "
+                        "row the generator never saw, on all columns and on quasi-identifiers such as age and "
+                        "gender (the worse test counts). 50% means no sign of copying (score 1.000); the closer to "
+                        "100%, the more the synthetic rows resemble the training rows (score towards 0). This test "
+                        "catches copying and near-copying; it does not prove the data is anonymous against every "
+                        f"attack. Exact copies of training rows: {rep['exact_copies']:.1%}.")
+    cols[3].caption(f"Rows closer to the training rows: {groups} (50% = no sign of copying)")
 else:
     cols[3].caption("Utility and privacy need held-out rows (set *Held out for the report* above 0).")
 
+scale = score_scale(rep)
+if len(scale):
+    st.altair_chart(score_scale_chart(scale), width="stretch", theme="streamlit")
+    st.caption("**How to read it:** each row is one score from 0 to 1 (overall divided by 100). The orange dot is "
+               "the synthetic data; the blue tick is the best score a synthetic table can honestly reach on that "
+               "test: as useful as real data, as close to the real rows as a fresh sample of real rows, and no sign "
+               "of copying. The closer the dot is to the tick, the better. Hover for the values.")
+    with st.expander("As a table"):
+        order = [m for m in ("Overall", "Utility", "Fidelity", "Privacy") if m in set(scale.metric)]
+        st.dataframe(scale.pivot(index="metric", columns="kind", values="shown")
+                     .reindex(index=order, columns=[k for k in SCALE_KINDS if k in set(scale.kind)]), width="stretch")
 for w in rep.get("warnings", []):
     st.warning(w, icon="⚠️")
+if "fidelity_real" in rep and rep["fidelity_real"] - rep.get("fidelity_floor", 0) < 0.1:
+    st.info("Most of the information in this table sits in the individual columns rather than in the links "
+            "between them, so fidelity here mainly checks the distribution of each column.", icon="ℹ️")
 with st.expander("How to read these scores"):
     st.markdown(
-        "- **Compare with the real-data numbers, not with 100.** On these tests a fresh sample of real rows "
-        "scores the *Real data* value; a synthetic table cannot honestly beat it.\n"
-        "- **Shuffled columns** have perfect per-column distributions but no relationships at all. Anything "
-        "close to that value is useless for analysis.\n"
-        "- **Utility 1.00×** means models trained on the synthetic rows work as well as models trained on the "
-        "real rows. Values above 1 are not better: they mean the outcome looks easier to predict than it is.\n"
+        "- **Compare with the *best achievable* values, not with 100.** They are the most a synthetic table can "
+        "honestly score on these tests: as useful as real data, as close to the real rows as a fresh sample of "
+        "real rows, and no sign of copying.\n"
+        "- **Utility 1.000** means a model trained on the synthetic rows performs exactly as well (100%) as one "
+        "trained on the real rows. Performing above 100% is not better: it means the outcome looks easier to "
+        "predict than it is, so it lowers the score just like performing below 100%.\n"
         "- **Fidelity on unseen rows** is the honest number. Fidelity on the training rows (the hackathon's "
         "definition) rewards copying.\n"
-        "- **Privacy** is a nearest-row test. It catches copying and near-copying, not every possible attack.")
+        "- **Privacy 1.000 means no sign of copying**, not that the data is anonymous. The nearest-row test checks "
+        "whether synthetic rows copy or sit unusually close to the real rows the generator learned from. It does "
+        "not cover every possible attack. (Real records themselves offer no privacy at all, which is why the "
+        "reference is called *best achievable*, not *real data*.)")
 
 c1, c2 = st.columns(2)
 c1.download_button("Download CSV", to_bytes(syn, "csv"), f"{Path(name).stem}_synthetic.csv", "text/csv",
@@ -221,8 +380,8 @@ c2.download_button("Download Parquet", to_bytes(syn, "parquet"), f"{Path(name).s
                    width="stretch")
 
 kinds = {c: i["kind"] for c, i in rep["columns"].items()}
-t_data, t_cmp, t_rules, t_types, t_raw = st.tabs(["Synthetic data", "Compare columns", "Rules learned",
-                                                   "Column types", "Report"])
+t_data, t_cmp, t_rel, t_rules, t_types, t_raw = st.tabs(["Synthetic data", "Compare columns", "Relationships",
+                                                          "Rules learned", "Column types", "Report"])
 with t_data:
     st.dataframe(syn.head(500), width="stretch", height=360)
     st.caption(f"{len(syn):,} synthetic rows; showing the first 500.")
@@ -246,14 +405,94 @@ with t_cmp:
                              "real": st.column_config.NumberColumn(format="%.1%"),
                              "synthetic": st.column_config.NumberColumn(format="%.1%")})
 
+with t_rel:
+    numc = [c for c in kinds if kinds[c] in ("numeric", "bool", "datetime")]
+    if len(numc) < 2:
+        st.info("Relationships need at least two number, date or true/false columns.")
+    else:
+        R, Sy = numeric_frame(df, numc, kinds), numeric_frame(syn, numc, kinds)
+        cr, cs = R.corr("spearman"), Sy.corr("spearman")
+        off = ~np.eye(len(numc), dtype=bool)
+        gap = float(np.nanmean(np.abs((cs - cr).to_numpy())[off]))
+        st.markdown("Synthetic data is only useful if columns stay linked the way they are in reality, for example "
+                    "older patients having higher blood pressure. This tab checks those links: the heatmap for every "
+                    "pair at once, the scatter for one pair in detail.")
+        st.markdown(f"#### Heatmap: which links changed\n"
+                    f"On average a link differs by **{gap:.3f}** between synthetic and real data, on a scale from "
+                    f"−1 to 1 (0 = identical; below 0.05 is very close).")
+        with st.expander("What is this heatmap and how do I use it?"):
+            st.markdown(
+                "- **One square per pair of columns.** The colour compares how strongly the two columns move "
+                "together in the synthetic data with the real data.\n"
+                "- **Strength is the rank correlation**, from −1 to 1: how consistently one column goes up (1) or "
+                "down (−1) when the other goes up. 0 means no link.\n"
+                "- **Grey:** the same strength as in the real data. **Blue:** the link is weaker in the synthetic "
+                "data. **Red:** stronger. The deeper the colour, the bigger the difference (±0.5 or more is the "
+                "deepest).\n"
+                "- **How to use it:** pick the columns that matter for your analysis in the box below, look for "
+                "deeply coloured squares, and hover one for the exact values. The table under the heatmap lists the "
+                "biggest differences; check those pairs in the scatter plot further down.")
+        strength = cr.abs().where(off).sum().sort_values(ascending=False)
+        show = st.multiselect("Columns in the heatmap (default: the 20 most connected)", numc,
+                              default=strength.index[:20].tolist())
+        if len(show) >= 2:
+            st.altair_chart(heatmap_chart(cr, cs, show), width="stretch", theme="streamlit")
+            st.caption("Grey: same strength as in the real data · blue: weaker in the synthetic data · red: "
+                       "stronger. Hover a square for the exact values.")
+            pairs = pd.DataFrame([dict(column=a, **{"with": b}, real=cr.loc[a, b], synthetic=cs.loc[a, b])
+                                  for i, a in enumerate(show) for b in show[i + 1:]])
+            pairs["difference"] = pairs.synthetic - pairs.real
+            with st.expander("Largest differences as a table"):
+                st.dataframe(pairs.reindex(pairs.difference.abs().sort_values(ascending=False).index).head(25),
+                             hide_index=True, width="stretch",
+                             column_config={k: st.column_config.NumberColumn(format="%.2f")
+                                            for k in ("real", "synthetic", "difference")})
+        st.divider()
+        cont = [c for c in numc if R[c].nunique() > 10]
+        if len(cont) >= 2:
+            st.markdown("#### Scatter: one pair of columns in detail")
+            with st.expander("What is this scatter plot and how do I use it?"):
+                st.markdown(
+                    "- **Each dot is one row** (a patient). Left: real data. Right: synthetic data. Both use the "
+                    "same axes, so the two clouds can be compared directly.\n"
+                    "- **Similar clouds** mean the relationship between the two columns survived, including curved "
+                    "patterns, clusters and outliers that a single correlation number in the heatmap cannot show.\n"
+                    "- **How to use it:** it opens on the most strongly linked pair. Choose any two columns, for "
+                    "example a pair the heatmap shows in blue or red. The title of each plot gives its rank "
+                    "correlation.")
+            sub = cr.loc[cont, cont].abs().where(~np.eye(len(cont), dtype=bool))
+            a0, b0 = np.unravel_index(np.nanargmax(sub.to_numpy()), sub.shape)  # strongest real pair first
+            c1, c2 = st.columns(2)
+            x = c1.selectbox("Horizontal axis", cont, index=int(a0))
+            y = c2.selectbox("Vertical axis", cont, index=int(b0))
+            if x != y:
+                st.altair_chart(scatter_chart(R, Sy, x, y), width="stretch", theme="streamlit")
+                st.caption("Up to 1,500 random rows from each table. Matching shapes mean the relationship between "
+                           "the two columns survived.")
+
 with t_rules:
-    st.markdown(f"**{len(rep['rules'])} rules** hold in every real row and were enforced on the synthetic rows "
-                f"({rep['rule_violations_before_repair']:.1%} of rows broke one before repair, "
-                f"{rep['rule_violations']:.1%} after). Rules implied by two others are not listed.")
-    if rep["rules"]:
-        st.dataframe(pd.DataFrame({"rule": rep["rules"]}), hide_index=True, width="stretch", height=360)
-    st.caption(f"Columns linked by a rule or recorded together move as one block during statistic "
-               f"matching ({rep['swap_blocks']} blocks).")
+    st.markdown("Rules that hold in **every** real row and would rarely hold by chance are learned from the data "
+                "and enforced on the synthetic rows. A table with one value per concept (age, BMI, glucose) has "
+                "few order rules; category rules are more common there.")
+    crules = rep.get("category_rules", [])
+    left, right = st.columns(2)
+    with left:
+        st.markdown(f"**Order rules (A ≤ B): {len(rep['rules'])}**  \n"
+                    f"Rows breaking one: {rep['rule_violations_before_repair']:.1%} before repair, "
+                    f"{rep['rule_violations']:.1%} after")
+        if rep["rules"]:
+            st.dataframe(pd.DataFrame({"rule": rep["rules"]}), hide_index=True, width="stretch", height=320)
+        st.caption("For example lowest ≤ highest, or admission ≤ discharge. Rules implied by two others are "
+                   f"not listed. Linked columns move as one block during statistic matching ({rep['swap_blocks']} "
+                   "blocks).")
+    with right:
+        st.markdown(f"**Category rules: {len(crules)}**  \n"
+                    f"Rows breaking one: {rep.get('category_violations_before_repair', 0):.1%} before repair, "
+                    f"{rep.get('category_violations', 0):.1%} after")
+        if crules:
+            st.dataframe(pd.DataFrame({"rule": crules}), hide_index=True, width="stretch", height=320)
+        st.caption("For example *if work_type = children then ever_married = No*, or *... then age ≤ 16*. "
+                   "A number outside the real range of its group is moved to the edge of that range.")
 
 with t_types:
     st.dataframe(pd.DataFrame([{"column": c, "detected type": i["kind"], "stored as": i["dtype"],

@@ -63,8 +63,11 @@ def _corr(n, si, sj, sii, sjj, sij):
 
 @njit(cache=True)
 def _run(Rk, Ob, B, uflat, uptr, unit_of, N, SX, SXX, SXY, C, S, H, Tc, Tm, validc, Ec, Em, idx,
-         n_iter, wc, wm, seed):
-    np.random.seed(seed)
+         n_iter, wc, wm, seed, reseed):
+    # Seeded once; later chunks continue the same random stream, so running the swaps in chunks
+    # (to report progress) gives exactly the same result as one long run.
+    if reseed:
+        np.random.seed(seed)
     n, p = Rk.shape
     nu = len(uptr) - 1
     logn = np.log(n)
@@ -175,11 +178,12 @@ def _run(Rk, Ob, B, uflat, uptr, unit_of, N, SX, SXX, SXY, C, S, H, Tc, Tm, vali
 
 
 def match_statistics(syn, real, cols, n_iter=2_000_000, seed=0, w_corr=1.0, w_mi=1.0, verbose=False,
-                     units=None, corr_cols=None):
+                     units=None, corr_cols=None, progress=None):
     """Return syn with blocks of `cols` swapped between rows to match real's correlations and MI.
 
     units: list of column groups swapped together (default: the ICU suffix groups).
     corr_cols: columns whose rank correlations count (default: all); leave out unordered categories.
+    progress: optional callback taking the finished share (0-1); the result does not depend on it.
     """
     from hackathon_synth_data_2026.fidelity import matrix_diff, mi_matrix
 
@@ -250,8 +254,15 @@ def match_statistics(syn, real, cols, n_iter=2_000_000, seed=0, w_corr=1.0, w_mi
     obj0 = wc * Ec.sum() + wm * Em.sum()
 
     idx = np.tile(np.arange(n), (len(units), 1))
-    acc, gain = _run(Rk, Ob, B, uflat, uptr, unit_of, N, SX, SXX, SXY, C, S, H, Tc, Tm, validc,
-                     Ec, Em, idx, n_iter, wc, wm, seed)
+    chunks = 20 if progress else 1
+    acc, gain = 0, 0.0
+    for k in range(chunks):
+        m = n_iter // chunks + (1 if k < n_iter % chunks else 0)
+        a, g = _run(Rk, Ob, B, uflat, uptr, unit_of, N, SX, SXX, SXY, C, S, H, Tc, Tm, validc,
+                    Ec, Em, idx, m, wc, wm, seed, k == 0)
+        acc, gain = acc + a, gain + g
+        if progress:
+            progress((k + 1) / chunks)
     if verbose:
         print(f"statmatch: {acc} of {n_iter} swaps kept; objective {obj0:.4f} -> {obj0 + gain:.4f}")
 

@@ -13,7 +13,11 @@ Steps, in order (each one was kept only if it raised the score; see ours/README.
   5. Clinical consistency repair (same rules as repair.py): 0% impossible patients.
   6. Statistic matching (statmatch.py): 2M greedy block swaps between rows to cut the
      remaining Spearman and mutual-information error. Blocks keep the repair rules intact.
-  7. Mortality relabelling: labels are redrawn from a risk model fitted on real_train only,
+  7. Learned-rule repair (v4): every rule that holds in all real_train rows and is unlikely by
+     chance is enforced, using anysynth.py's rule learner: 95 order rules (MAP <= SysABP, ...) and
+     43 category rules (a patient is in at most one of CCU, CSRU and SICU; no ventilation in
+     the last 8 hours caps MechVentDuration; ...).
+  8. Mortality relabelling: labels are redrawn from a risk model fitted on real_train only,
      at temperature 0.3 (less label noise than real data), with the real death rate.
 
 Only real_train is used. real_test is never read.
@@ -82,10 +86,11 @@ def importance_order(real, path=None):
 # ---------------------------------------------------------------------------
 
 def cart_synthesize(real, n, order, rng, min_leaf=10, leaf_top=None, top_k=0, label_first=True, seed=0,
-                    cat_cols=()):
+                    cat_cols=(), progress=None):
     """Generate n rows column by column. real must be all-float (see to_float).
 
     cat_cols: integer-coded categorical columns, always fitted with a classification tree.
+    progress: optional callback taking the finished share (0-1).
     """
     syn = pd.DataFrame(index=range(n))
     done = []
@@ -116,6 +121,8 @@ def cart_synthesize(real, n, order, rng, min_leaf=10, leaf_top=None, top_k=0, la
             out[~smiss] = leaf_sample(m, Xr[obs], yo, Xs[~smiss], rng)
         syn[c] = out
         done.append(c)
+        if progress:
+            progress((i + 1) / len(order))
     return syn
 
 
@@ -216,7 +223,7 @@ def _sqrtm(m):
     return (v * np.sqrt(np.maximum(w, 0))) @ v.T
 
 
-def restore_correlations(syn, real, cols, rng, strength=1.0, iters=2, fixed=()):
+def restore_correlations(syn, real, cols, rng, strength=1.0, iters=2, fixed=(), progress=None):
     """Reorder observed values within each column so the Spearman matrix moves towards real's.
 
     CART synthesis shrinks correlations (slope ~0.87 on this data). Each column keeps exactly
@@ -228,7 +235,7 @@ def restore_correlations(syn, real, cols, rng, strength=1.0, iters=2, fixed=()):
     syn = syn.copy()
     to_pearson = lambda s: 2 * np.sin(np.pi * s / 6)
     target = to_pearson(real[cols].corr("spearman").to_numpy())
-    for _ in range(iters):
+    for it in range(iters):
         X = syn[cols].to_numpy()
         mask = ~np.isnan(X)
         n = len(X)
@@ -260,6 +267,8 @@ def restore_correlations(syn, real, cols, rng, strength=1.0, iters=2, fixed=()):
             new = X[:, j].copy()
             new[np.flatnonzero(o)[np.argsort(Zn[o, j])]] = vals
             syn[c] = new
+        if progress:
+            progress((it + 1) / iters)
     return syn
 
 
@@ -286,27 +295,50 @@ def finalize(syn, real_raw):
 
 def generate(real_raw, seed=0, n=None, min_leaf=10, leaf_top=None, top_k=0, label_first=True,
              relabel_temp=None, label_params=None, do_repair=True, match=False, order=None,
-             importance_path=None, label_model=None, corr_strength=0.0, corr_iters=2, corr_fixed_top=0, demo_noise=0.0, stat_iters=0, stat_verbose=False):
+             importance_path=None, label_model=None, corr_strength=0.0, corr_iters=2, corr_fixed_top=0, demo_noise=0.0, stat_iters=0, stat_verbose=False,
+             learned_rules=False):
     rng = np.random.default_rng(seed)
     real = to_float(real_raw.drop(columns=[ID]))
     n = n or len(real)
     order = order or importance_order(real_raw, importance_path)
+    feats = [c for c in real.columns if c != TARGET]
+    linked, eq_links = set(), []
+    if learned_rules:  # rules that hold in every real row (see step 7)
+        import anysynth as AS
+        schema = AS.detect_schema(real_raw)
+        rules_order, rules_equal = AS.find_rules(real, [c for c in feats if schema[c]["kind"] == "numeric"])
+        crules = AS.find_category_rules(real, schema, feats)
+        # Columns tied by an "if A then B" rule (CCU, CSRU, SICU) are drawn consistently by CART.
+        # The later steps keep them together instead of moving each one on its own.
+        eq_links = [(r[0], r[3]) for r in crules if r[2] == "eq"]
+        linked = {c for pair in eq_links for c in pair}
     syn = cart_synthesize(real, n, order, rng, min_leaf, leaf_top, top_k, label_first, seed)
     if demo_noise > 0:  # jitter demographics so exact real (Age, Height, Weight) combinations are not reused
         for c in DEMO_NUMERIC:
             q75, q25 = np.nanpercentile(real[c], [75, 25])
             syn[c] = syn[c] + rng.normal(0, demo_noise * (q75 - q25), n)
     if corr_strength > 0:
-        feats = [c for c in real.columns if c != TARGET]
-        syn = restore_correlations(syn, real, feats, rng, corr_strength, corr_iters, set(order[:corr_fixed_top]))
+        syn = restore_correlations(syn, real, feats, rng, corr_strength, corr_iters,
+                                   set(order[:corr_fixed_top]) | linked)
     if match:  # before repair, so the repaired table stays clinically consistent
-        syn = match_marginals(syn, real, [c for c in real.columns if c != TARGET], rng)
+        syn = match_marginals(syn, real, [c for c in feats if c not in linked], rng)
     if do_repair:
         syn = repair(syn)
     if stat_iters > 0:  # block swaps between rows: keeps marginals and the repair rules
-        from statmatch import match_statistics
-        syn = match_statistics(syn, real, [c for c in real.columns if c != TARGET], stat_iters, seed,
-                               verbose=stat_verbose)
+        from statmatch import make_units, match_statistics
+        units = make_units(feats)
+        for a, b in eq_links:  # tied columns are swapped as one block
+            ua, ub = (next(u for u in units if c in u) for c in (a, b))
+            if ua is not ub:
+                units.remove(ub)
+                ua.extend(ub)
+        syn = match_statistics(syn, real, feats, stat_iters, seed, verbose=stat_verbose, units=units)
+    if learned_rules:  # after every step that moves values, so nothing breaks the rules again
+        for _ in range(5):  # fixing one rule type can touch the other
+            syn = AS.repair_category_rules(syn, crules, rng)
+            syn = AS.repair_rules(syn, rules_order, rules_equal)
+            if not AS.category_violations(syn, crules) and not AS.rule_violations(syn, rules_order):
+                break
     if not label_first or relabel_temp is not None:  # last, so labels follow the final features
         model, cols = label_model or fit_label_model(real, label_params)
         syn[TARGET] = relabel(syn, model, cols, real[TARGET].mean(), rng,
@@ -315,7 +347,8 @@ def generate(real_raw, seed=0, n=None, min_leaf=10, leaf_top=None, top_k=0, labe
 
 
 BEST = dict(min_leaf=10, demo_noise=0.25, corr_strength=1.0, corr_iters=10, match=True,
-            do_repair=True, relabel_temp=0.3, stat_iters=2_000_000)
+            do_repair=True, relabel_temp=0.3, stat_iters=2_000_000, learned_rules=True)
+# v3 (ours/submissions/v3_seed10.parquet) is BEST with learned_rules=False.
 
 
 def ensure_importance(train_path, path=ROOT / "ours/train_imp.json"):
@@ -343,6 +376,8 @@ def main():
                     help="statistic-matching swap attempts (0 = off)")
     ap.add_argument("--no-match", action="store_true", help="skip marginal matching")
     ap.add_argument("--no-repair", action="store_true", help="skip the clinical repair")
+    ap.add_argument("--no-learned-rules", action="store_true",
+                    help="skip the learned-rule repair (gives the v3 submission's pipeline)")
     args = ap.parse_args()
     ensure_importance(args.train)
     real = pd.read_parquet(args.train)
@@ -350,7 +385,7 @@ def main():
                    corr_strength=1.0 if args.corr_iters > 0 else 0.0, corr_iters=args.corr_iters,
                    match=not args.no_match, do_repair=not args.no_repair,
                    relabel_temp=None if args.relabel_temp < 0 else args.relabel_temp,
-                   stat_iters=args.stat_iters)
+                   stat_iters=args.stat_iters, learned_rules=not args.no_learned_rules)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     syn.to_parquet(args.out, index=False)
     print("wrote", args.out, syn.shape)

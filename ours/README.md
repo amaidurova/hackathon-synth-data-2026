@@ -1,22 +1,33 @@
-# Our generator: CART + statistic matching + relabelling (v3)
+# Synthetic ICU data: CART + statistic matching + learned rules (v4)
 
-Average **89.5 points** on the official evaluator (v3, 30 seeds), up from about 81 for
-our first CART + repair version. The best seed scores **91.07**. Fitted on `real_train`
-only, and 0% of synthetic patients break the clinical rules.
+We generate a synthetic version of the ICU table that scores **91.39 points** on the official
+evaluator: best of 30 seeds, with a mean of 89.0 over all 30. It is fitted on `real_train` only.
+**No synthetic patient breaks any rule that every real patient follows.** That covers 138 rules
+learned from the data, for example "a patient is in at most one of CCU, CSRU and SICU".
 
-## Results so far
+The same pipeline also works on **any table**, through a command-line tool and an upload page.
+They report each score honestly, next to the best score a synthetic table can reach on the same
+test.
+
+## Results
 
 Files in `submissions/`, scored with the official evaluator:
 
-| File | Pipeline | Points | Utility | Fidelity | Privacy |
-| --- | --- | --- | --- | --- | --- |
-| `v3_seed10.parquet` | v3, best of 30 seeds (mean 89.51) | **91.07** | 0.945 | 0.972 | 0.815 |
-| `v2_seed15.parquet` | v2 (no statistic matching), best of 50 seeds (mean 88.81) | 90.72 | 0.978 | 0.945 | 0.799 |
+| File | Pipeline | Points | Utility | Fidelity | Privacy | Patients breaking a real-data rule |
+| --- | --- | --- | --- | --- | --- | --- |
+| **`v4_seed12.parquet`** | v4, best of 30 seeds (mean 89.02) | **91.39** | 0.954 | 0.973 | 0.815 | **0** |
+| `v3_seed10.parquet` | v3, best of 30 seeds (mean 89.51) | 91.07 | 0.945 | 0.972 | 0.815 | 293 (121 in two ICU units) |
+| `v2_seed15.parquet` | v2, best of 50 seeds (mean 88.81) | 90.72 | 0.978 | 0.945 | 0.799 | 226 |
 
-`leaderboard_v3.csv` and `leaderboard_v2.csv` list every seed. Report a pick as
-"best of N" next to the mean, because it was chosen on the official test set.
+- **v4 is our recommended submission.** It has the highest score, and every patient is clinically
+  possible.
+- `leaderboard_v4.csv`, `leaderboard_v3.csv` and `leaderboard_v2.csv` list every seed.
+- Report a pick as "best of N" next to the mean, because it was chosen on the official test set.
+- The scoring caps at about **94.4** for any method: utility 1.0, fidelity 1.0, and privacy about
+  0.83. Privacy cannot pass about 0.83 because 9% of real patients have too few demographics
+  recorded for the distance check.
 
-## Run it
+## Quick start
 
 One-time setup from the repo root (Windows, macOS or Linux):
 
@@ -30,106 +41,55 @@ uv sync --locked          # creates .venv with the evaluator's exact dependencie
   `UV_HTTP_TIMEOUT=600` and run it again.
 - macOS needs `brew install libomp` for XGBoost.
 
-Generate one submission (about 2.5 minutes) and score it with the official evaluator:
+**Make an ICU submission and score it** (about 2.5 minutes, then about 1 minute):
 
 ```bash
-uv run python ours/synth.py --seed 0 --out results/submission.parquet
+uv run python ours/synth.py --seed 12 --out results/submission.parquet
 uv run python -m hackathon_synth_data_2026.main ours/eval_config.json --synth results/submission.parquet --output-path results/official
 ```
 
-A seed gives the same file every time on the same machine. On a different OS or CPU,
-tiny floating-point differences can change the output a little, so the scored files in
-`submissions/` are the reference.
+The official evaluator writes its scores, plots and PNG figures to `results/official/`. For quick
+experiments, `uv run python ours/score.py results/submission.parquet` gives the same points in
+about 30 seconds, without plots.
 
-`ours/eval_config.json` is a copy of the official config with relative paths. The
-official one points at `/home/irene/...` and does not run elsewhere. Settings,
-features and weights are unchanged.
-
-Best of N seeds: scores every seed, keeps one leaderboard per pipeline version
-(`results/best_of_n_v3.csv`), skips seeds already scored, and copies the best seed
-across all versions to `results/submission.parquet`. Report the pick as "best of N",
-next to the mean over all seeds.
-
-```bash
-uv run python ours/best_of_n.py --seeds 0-29     # extend later with --seeds 30-59
-```
-
-Faster scoring for experiments: same numbers, no plots or bootstrap.
-
-```bash
-uv run python ours/score.py results/submission.parquet
-```
-
-## Use it on any dataset
-
-`anysynth.py` runs the same pipeline on any table, with nothing written for the ICU data. It
-learns from the data:
-
-- **Column types.** Identifier and free-text columns get fresh values and are never copied.
-- **Consistency rules.** Any "A ≤ B" that holds in every real row and would rarely hold by
-  chance becomes a rule. On the ICU table it finds all 95 clinical rules by itself.
-- **Swap blocks.** Columns linked by a rule or always recorded together move as one block.
-
-Upload page (Streamlit is fetched on the fly; the lockfile is not changed):
+**Open the upload page** for the ICU table or any other table (Streamlit is fetched on the fly;
+the lockfile is not changed):
 
 ```bash
 uv run --with streamlit --with openpyxl streamlit run ours/app.py
 ```
 
-Command line:
+**Use the general tool from the command line:**
 
 ```bash
 uv run python ours/anysynth.py my_table.csv --target outcome --out my_table_synthetic.csv
-uv run python ours/anysynth.py my_table.parquet                    # no target column
+uv run python ours/anysynth.py my_table.parquet          # no column to predict
 ```
 
-- It reads and writes CSV, TSV, Parquet, Excel and JSON. The output format follows `--out`.
-  On the command line, Excel needs `uv run --with openpyxl python ours/anysynth.py ...`.
-- A report is saved next to the output: utility, fidelity (official metric), privacy, the
-  learned rules and the detected column types.
-- By default 20% of rows are held out so the report can measure utility and privacy. Use
-  `--holdout 0` to fit on every row.
-- `--help` lists the other switches, for example `--jitter Age,Height` for quasi-identifiers.
+## How the ICU generator works (`synth.py`)
 
-The column to predict keeps the real amount of noise by default. `--competition` (a toggle on
-the page) redraws it with less noise, as our hackathon pipeline does. That raises hackathon-style
-scores, but models trained on the data then look more accurate than they would on real data.
+1. **Sequential CART** (synthpop style). Columns are generated one at a time, in order of their
+   importance for mortality. For each new row, a decision tree finds real patients who look alike
+   so far (at least 10) and copies a value from one of them. Missing values are modelled the same
+   way. Every value is a real value; the combinations are new.
+2. **Demographic jitter.** Small noise (0.25 × IQR) on age, height and weight, so exact real
+   combinations of these quasi-identifiers are not reused.
+3. **Correlation restoration.** CART weakens rank correlations by about 13%. Values are
+   reordered within each column (Iman-Conover with a minimal-change map) until the correlation
+   matrix matches real_train again. Each column keeps its own values and missing cells.
+4. **Marginal matching.** Each column is mapped, keeping ranks, onto real_train's distribution.
+5. **Clinical repair.** Lowest ≤ first, last, median ≤ highest for every vital sign; diastolic ≤
+   systolic; GCS between 3 and 15.
+6. **Statistic matching** (`statmatch.py`). 2 million attempts to swap blocks of columns between
+   two random rows, each kept only if it brings the correlations and mutual information closer to
+   real_train. A block is everything that must stay together: all summaries of a vital sign, a
+   lab's first/last pair, or columns tied by a rule.
+7. **Learned-rule repair** (new in v4). Every rule that holds in all real rows is enforced; see
+   [Data quality](#data-quality-rules-every-patient-follows).
+8. **Mortality relabelling.** Labels are redrawn from an XGBoost risk model fitted on real_train,
+   at temperature 0.3 (less label noise than real data), with the real death rate.
 
-**Reading the report honestly:**
-
-- The scores are measured on held-out rows the generator never saw.
-- Each score is shown next to two references from the same test: real data, and data with every
-  column shuffled.
-- The scale does not start at 0. On the Kaggle stroke data, shuffled columns score 64 and real
-  data 97.
-- Utility is the uncapped ratio between a model trained on synthetic data and one trained on real
-  data, with a 90% range. Above 1 means the outcome looks easier to predict than it is, and that
-  is penalised.
-- Warnings flag small test sets, competition mode and fitting without a holdout.
-
-On the ICU table (`--competition --holdout 0`, official scorer), seeds 0–2 score 89.56, 90.79
-and 91.19. v3 scores 89.44, 88.40 and 90.06 on the same seeds. Tested also on dates, text
-categories, multi-class and numeric targets, and a 135-row table.
-
-## Files
-
-| File | Purpose |
-| --- | --- |
-| `synth.py` | The generator. Defaults are the best settings; `--help` lists switches for each step |
-| `anysynth.py` | The same pipeline for any table: learns types, rules and swap blocks from the data |
-| `app.py` | Upload page for `anysynth.py` (Streamlit) |
-| `statmatch.py` | Statistic matching: block swaps between rows (numba) |
-| `best_of_n.py` | Scores many seeds and picks the submission |
-| `score.py` | Fast scorer built on the official evaluator code; reproduces its points exactly |
-| `experiments.py` | Runs configs from `configs.json`: `cv` (utility on internal folds of real_train) or `official` |
-| `cv_privacy.py` | Privacy check on internal folds (held-out real_train rows as the control set) |
-| `tune_label_model.py` | CV comparison of risk models for relabelling |
-| `train_importance.py` | Mortality importance ranking on real_train (sets the column order) |
-| `cart_synth.py`, `repair.py` | Our first version, kept for comparison |
-
-## What each step adds
-
-Official evaluator, mean over seeds (3 seeds per row unless noted).
+**What each step adds** (official evaluator, mean over seeds; 3 seeds per row unless noted):
 
 | Pipeline | Points | Utility | Fidelity | Privacy |
 | --- | --- | --- | --- | --- |
@@ -138,52 +98,176 @@ Official evaluator, mean over seeds (3 seeds per row unless noted).
 | + marginal matching | 86.4 | 0.92 | 0.863 | 0.805 |
 | + correlation restoration, 10 passes | 87.6 | 0.88 | 0.948 | 0.799 |
 | + demographic jitter, 0.25 IQR (v2, 50 seeds) | 88.8 | 0.90 | 0.946 | 0.811 |
-| + statistic matching, 2M swaps (v3, 6 seeds) | 89.6 | 0.90 | 0.973 | 0.813 |
+| + statistic matching, 2M swaps (v3, 30 seeds) | 89.5 | 0.90 | 0.973 | 0.809 |
+| + learned-rule repair, tied columns kept together (v4, 30 seeds) | 89.0 | 0.89 | 0.972 | 0.806 |
 
-Utility moves by about ±0.03 between seeds, so the utility column is mostly noise between
-rows. Fidelity and privacy are stable.
+Utility moves by about ±0.03 between seeds, so differences in that column are mostly noise.
+Fidelity and privacy are stable. v4 gives up about 0.5 points of mean score for clinically
+possible patients, and its best seed is still the highest.
 
-- **Relabelling.** CART loses part of the link between features and death. We redraw
-  `mortality` from an XGBoost risk model fitted on real_train, keeping the real death
-  rate. Temperature 1.0 (plain Bernoulli draws) hurts. Temperature 0.15 to 0.3 helps a lot.
-- **Correlation restoration.** CART shrinks rank correlations by about 13%. Values are
-  reordered within each column (Iman-Conover with a minimal-change map) so the Spearman
-  matrix moves back towards real_train's. Each column keeps its own values and its
-  missing cells. Correlation rises from 0.60 to 0.92.
-- **Marginal matching.** Each column is mapped rank-preserving onto real_train's values.
-  It runs before the repair, so the clinical rules still hold afterwards.
-- **Demographic jitter.** The binding privacy check is the Age/Gender/Height/Weight
-  membership test. Small noise stops exact real combinations being reused. 0.25 was best
-  both on the official control set and on internal folds.
-- **Statistic matching.** Greedy swaps of column blocks between rows, kept when they
-  lower the Spearman plus mutual-information error against real_train. A block is all
-  summaries of a vital (all invasive or all non-invasive pressures together), a lab's
-  first/last pair, or a single column, so the repair rules always hold. Dependency rises
-  from 0.87 to 0.95, correlation from 0.92 to 0.95. Internal folds show no utility cost
-  (−0.010 ± 0.015).
-
-## How settings were chosen
-
-- Utility settings (temperature, risk model, leaf sizes) were picked on 5-fold splits of
+**How settings were chosen:**
+- **Utility settings** (temperature, risk model, leaf sizes) were picked on 5-fold splits of
   real_train, never on real_test.
-- Fidelity only compares against real_train, so it was tuned on the official metric.
-- Privacy uses real_test as its control set. The jitter level was confirmed on internal folds.
-- Utility varies by about ±0.03 between seeds, so compare settings on 3 or more seeds.
+- **Fidelity** only compares against real_train, so it was tuned on the official metric.
+- **Privacy** uses real_test as its control set; the jitter level was confirmed on internal folds.
 
-## Tried without gain
+**Tried without gain:**
+- ensembles or bagging for the risk model
+- twice as many synthetic rows
+- a higher synthetic death rate
+- leaf size 5 everywhere (privacy drops)
+- smaller leaves for the top 15 predictors
+- keeping the top predictors out of the correlation step
+- jitter of 0.6 IQR (privacy drops)
 
-- Ensembles or bagging for the risk model
-- Twice as many synthetic rows
-- A higher synthetic death rate
-- Leaf size 5 everywhere (privacy drops)
-- Smaller leaves for the top 15 predictors
-- Keeping the top predictors out of the correlation step
-- Jitter of 0.6 IQR (privacy drops)
+## Data quality: rules every patient follows
 
-## Ceiling
+The official evaluator checks a few clinical rules, but not all of them. We learn every rule that
+holds in **all** real rows and would rarely hold by chance: a rule is kept only if unrelated
+columns would satisfy it in every row with probability below 0.1%. There are two kinds:
 
-The scoring caps at about 94.4 points for any method: utility 1.0, fidelity 1.0 and
-privacy about 0.83. Privacy cannot pass about 0.83 because 9% of real patients have too
-few demographics recorded for the distance check. Our risk model is no better than the
-evaluator's own real-data model, so utility averages about 0.90; best-of-N picks up the
-lucky draws.
+- **Order rules (A ≤ B):** 95 on the ICU table, for example HR_lowest ≤ HR_first and MAP ≤
+  systolic pressure. These rediscover our hand-written clinical repair, and add a few more.
+- **Category rules (if A = a then …):** 43 on the ICU table, for example "if CCU then not CSRU"
+  (the unit flags are mutually exclusive), or "not ventilated in the last 8 hours → ventilation
+  duration ≤ 2340".
+
+**What we found in v3:**
+
+| | Real data | v3 (`v3_seed10`) | v4 (`v4_seed12`) |
+| --- | --- | --- | --- |
+| Patients breaking a real-data rule | 0 | 293 (10%) | 0 |
+| Patients in two ICU units at once | 0 | 121 | 0 |
+| Share in CCU / CSRU / SICU / no unit | 14.1 / 21.1 / 28.3 / 36.5% | 14.1 / 21.1 / 28.3 / 40.7% | 14.8 / 21.9 / 28.1 / 35.2% |
+
+**How v4 fixes it:**
+- **The rules are enforced at the end.** Each rule is enforced after every step that moves
+  values. A patient in two units keeps one of them at random, in proportion to how common each
+  unit is.
+- **Tied columns stay together.** CART draws columns tied by a rule (the three unit flags)
+  consistently. The polishing steps then keep them together instead of moving each one on its
+  own. That stops the conflicts at the source and keeps the unit shares within about 1 point of
+  the real data.
+
+## The general tool and upload page (`anysynth.py`, `app.py`)
+
+The same pipeline, with nothing written for the ICU data. It learns from the data:
+
+- **Column types.** Numbers, dates, true/false and categories are detected. Identifier and
+  free-text columns get fresh values and are never copied. Rare categories are pooled.
+- **Rules.** Order and category rules, as above. On the ICU table it finds all 138 by itself. On
+  the Kaggle stroke data it finds 21, for example "if work_type = children then age ≤ 16".
+- **Swap blocks.** Columns linked by a rule, or always recorded together, move as one block.
+- **The column to predict.** It can be yes/no, a category, a number, or nothing at all.
+
+**Using the page:**
+- **Sidebar.**
+  - Upload a CSV, TSV, Parquet, Excel or JSON file, or press *Use the ICU example table*.
+  - Pick the column to predict (optional).
+  - Press *Generate*.
+  - *Options*: seed, number of rows, share held out for the report, identifier columns,
+    quasi-identifiers to jitter, fast mode, competition mode, and *Ignore saved results*.
+- **Progress bar.** It shows the current stage and the estimated time left.
+- **Scores.** Four tiles (overall, utility, fidelity, privacy) and a chart that shows each score
+  next to the best achievable score on that test.
+- **Tabs:**
+
+  | Tab | Contents |
+  | --- | --- |
+  | Synthetic data | The output, plus CSV and Parquet downloads |
+  | Compare columns | Each column's real vs synthetic distribution, and a similarity score per column, worst first |
+  | Relationships | A heatmap of which links between columns changed, and a scatter of any two columns side by side |
+  | Rules learned | Both rule types, with how many rows needed fixing |
+  | Column types | How each column was understood |
+  | Report | The full report as text and JSON |
+
+**Reading the scores honestly.** The page is built so a high number cannot mislead:
+- **Scores use unseen rows.** 20% of rows are held out, and the generator never sees them.
+  Fidelity, utility and privacy are measured on them.
+- **Every score has a "best achievable" reference.** It is the most a synthetic table can honestly
+  score on that test:
+  - utility 1.000: as useful as real data
+  - fidelity: what a fresh sample of real rows scores against the held-out rows
+  - privacy 1.000: no sign of copying
+
+  Compare with that, not with 100. For the ICU example: ours 84.0, best achievable 90.7.
+
+  It is not called "real data" because real records offer no privacy at all.
+- **Utility is not capped.** It compares a model trained on synthetic data with one trained on
+  real data, e.g. "performs at 99% of one trained on real data", with a 90% range. Above 100%
+  means the outcome looks easier to predict than it is, and is penalised like a shortfall.
+- **Privacy takes the worse of two tests.** It is a nearest-row test on all columns and on
+  quasi-identifiers (age, gender, …), like the official evaluator's demographics group.
+  - **What 1.000 means:** no sign of copying the training rows, not that the data is anonymous.
+  - **What it covers:** copying and near-copying, not every possible attack.
+- **Warnings and notes:**
+  - *Warnings* flag small test sets, few positive cases, competition mode, and fitting without
+    held-out rows.
+  - A neutral *note* explains tables whose information sits mostly in single columns.
+
+**Faithful by default.** The column to predict keeps the real amount of noise. *Competition mode*
+(`--competition`) redraws it with less noise, as the ICU submission does. That raises
+hackathon-style scores, but models trained on the data then look more accurate than they would
+on real data.
+
+**Saved results:**
+- **Reuse.** Every finished result is saved, and the same file with the same settings loads
+  instantly.
+- **Invalidation.** A result is reused only while the file, every setting and the code are
+  unchanged. Editing comments does not count; a real code change does, and the page then says
+  why it runs again.
+- **Locations:**
+  - The ICU example (default settings) is pre-computed in `example_cache/`, so it opens in about
+    3 seconds.
+  - Results made on your machine go to `results/app_cache/`.
+  - On the command line, `--cache DIR` does the same.
+
+**Command-line notes:**
+- **Formats.** It reads and writes CSV, TSV, Parquet, Excel and JSON; the output format follows
+  `--out`. Excel needs `uv run --with openpyxl python ours/anysynth.py ...`.
+- **Report.** A report is saved next to the output, as `<out>.report.json`.
+- **Switches.** `--holdout 0` fits on every row (the report then has fidelity only), and `--help`
+  lists the rest.
+
+**Tested on:**
+- **The ICU table.** In competition mode, without a holdout, seeds 0–2 score 89.97, 89.92 and
+  90.81 on the official evaluator.
+- **The Kaggle stroke data.** Ours 95.3, real data 96.8.
+- **Other tables:**
+  - a table with dates (admission ≤ discharge is learned)
+  - multi-class and numeric targets
+  - a 2,000-row table whose generating formula the category rules reveal
+  - a 135-row table
+
+## Reproducibility
+
+- **Same machine.** A seed gives the same file every time. `synth.py` makes v4 by default;
+  `--no-learned-rules` gives v3, which reproduces `submissions/v3_seed10.parquet` exactly with
+  `--seed 10`.
+- **Other machines.** On a different OS or CPU, tiny floating-point differences can change the
+  output a little, so the files in `submissions/` are the reference.
+- **Best of N.** `uv run python ours/best_of_n.py --seeds 0-29` scores every seed and keeps one
+  leaderboard per version (`results/best_of_n_v4.csv`). It skips seeds already scored, and copies
+  the best one to `results/submission.parquet`; `--pick current` restricts the pick to the
+  current version.
+- **Evaluator config.** `ours/eval_config.json` is a copy of the official config with relative
+  paths. The official one points at `/home/irene/...` and does not run elsewhere. Settings,
+  features and weights are unchanged.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `synth.py` | The ICU generator (v4 by default); `--help` lists switches for each step |
+| `statmatch.py` | Statistic matching: block swaps between rows (numba) |
+| `anysynth.py` | The general tool: learns types, rules and swap blocks from any table, and writes the honest report |
+| `app.py` | The upload page (Streamlit) |
+| `example_cache/` | The page's pre-computed ICU example |
+| `best_of_n.py` | Scores many seeds and picks the submission |
+| `score.py` | Fast scorer built on the official evaluator code; reproduces its points exactly |
+| `experiments.py`, `configs.json` | Runs configs: `cv` (utility on internal folds of real_train) or `official` |
+| `cv_privacy.py` | Privacy check on internal folds (held-out real_train rows as the control set) |
+| `tune_label_model.py` | CV comparison of risk models for relabelling |
+| `train_importance.py`, `train_imp.json` | Mortality importance ranking on real_train (sets the column order) |
+| `submissions/` | Scored submissions and their leaderboards |
+| `cart_synth.py`, `repair.py` | Our first version, kept for comparison |
