@@ -55,6 +55,7 @@ warnings.filterwarnings("ignore")
 ID_NAME = re.compile(r"(id|uuid|guid|key|ssn|mrn)$|^id[_\W]", re.I)
 MAX_CATEGORIES = 50     # text columns with more distinct values get rare values pooled
 RARE = 5                # categories seen fewer times are pooled into "(other)" (privacy)
+CODE_LEVELS = 20        # text columns holding at most this many distinct whole numbers are codes, not numbers
 OTHER = "(other)"
 
 
@@ -129,9 +130,13 @@ def detect_schema(df, id_cols=()):
             as_date = (pd.to_datetime(text, errors="coerce", format="mixed")
                        if not numeric and len(nn) and text.str.contains(r"\d[-/.:]\d", regex=True).mean() > 0.9
                        else None)
-            if numeric:
-                info.update(kind="numeric", integer=bool(np.all(np.mod(as_num.dropna(), 1) == 0)),
-                            parse="number")
+            integer = numeric and bool(np.all(np.mod(as_num.dropna(), 1) == 0))
+            if numeric and integer and nn.nunique() <= CODE_LEVELS:
+                # whole numbers stored as text with few values ("1", "2", ... admission type) are codes:
+                # modelled and written back as categories, never as 1.0, 2.0
+                info.update(kind="category", pooled=0)
+            elif numeric:
+                info.update(kind="numeric", integer=integer, parse="number")
             elif as_date is not None and as_date.notna().mean() > 0.98:
                 info.update(kind="datetime", tz=None, parse="date")
             elif len(nn) > 20 and nn.is_unique:
@@ -194,8 +199,9 @@ def decode(syn, schema, real):
         if k == "numeric":
             if info.get("integer"):
                 v = np.round(v)
-            if info.get("parse") == "number":
-                col = pd.Series(v)
+            if info.get("parse") == "number":  # numbers that came as text go back as text
+                txt = [None if m else (str(int(x)) if info.get("integer") else repr(float(x))) for x, m in zip(v, miss)]
+                col = pd.Series(txt, dtype="string" if info["dtype"] in ("string", "str") else object)
             elif info["integer"] and pd.api.types.is_integer_dtype(info["dtype"].lower()):
                 col = pd.Series(v).astype("Int64" if miss.any() or info["dtype"][0] == "I" else info["dtype"])
             else:
@@ -270,7 +276,7 @@ def repair_rules(syn, rules, eq, passes=100):
         return syn
     cols = sorted({c for r in rules for c in r})
     pos = {c: i for i, c in enumerate(cols)}
-    X = syn[cols].to_numpy(dtype=float)
+    X = np.array(syn[cols].to_numpy(dtype=float), copy=True)  # writable under pandas 3 as well
     pairs = [(pos[a], pos[b]) for a, b in rules]
     with np.errstate(invalid="ignore"):
         for _ in range(passes):
