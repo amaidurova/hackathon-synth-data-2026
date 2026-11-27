@@ -60,11 +60,64 @@ Faster scoring for experiments: same numbers, no plots or bootstrap.
 uv run python ours/score.py results/submission.parquet
 ```
 
+## Use it on any dataset
+
+`anysynth.py` runs the same pipeline on any table, with nothing written for the ICU data. It
+learns from the data:
+
+- **Column types.** Identifier and free-text columns get fresh values and are never copied.
+- **Consistency rules.** Any "A ≤ B" that holds in every real row and would rarely hold by
+  chance becomes a rule. On the ICU table it finds all 95 clinical rules by itself.
+- **Swap blocks.** Columns linked by a rule or always recorded together move as one block.
+
+Upload page (Streamlit is fetched on the fly; the lockfile is not changed):
+
+```bash
+uv run --with streamlit --with openpyxl streamlit run ours/app.py
+```
+
+Command line:
+
+```bash
+uv run python ours/anysynth.py my_table.csv --target outcome --out my_table_synthetic.csv
+uv run python ours/anysynth.py my_table.parquet                    # no target column
+```
+
+- It reads and writes CSV, TSV, Parquet, Excel and JSON. The output format follows `--out`.
+  On the command line, Excel needs `uv run --with openpyxl python ours/anysynth.py ...`.
+- A report is saved next to the output: utility, fidelity (official metric), privacy, the
+  learned rules and the detected column types.
+- By default 20% of rows are held out so the report can measure utility and privacy. Use
+  `--holdout 0` to fit on every row.
+- `--help` lists the other switches, for example `--jitter Age,Height` for quasi-identifiers.
+
+The column to predict keeps the real amount of noise by default. `--competition` (a toggle on
+the page) redraws it with less noise, as our hackathon pipeline does. That raises hackathon-style
+scores, but models trained on the data then look more accurate than they would on real data.
+
+**Reading the report honestly:**
+
+- The scores are measured on held-out rows the generator never saw.
+- Each score is shown next to two references from the same test: real data, and data with every
+  column shuffled.
+- The scale does not start at 0. On the Kaggle stroke data, shuffled columns score 64 and real
+  data 97.
+- Utility is the uncapped ratio between a model trained on synthetic data and one trained on real
+  data, with a 90% range. Above 1 means the outcome looks easier to predict than it is, and that
+  is penalised.
+- Warnings flag small test sets, competition mode and fitting without a holdout.
+
+On the ICU table (`--competition --holdout 0`, official scorer), seeds 0–2 score 89.56, 90.79
+and 91.19. v3 scores 89.44, 88.40 and 90.06 on the same seeds. Tested also on dates, text
+categories, multi-class and numeric targets, and a 135-row table.
+
 ## Files
 
 | File | Purpose |
 | --- | --- |
 | `synth.py` | The generator. Defaults are the best settings; `--help` lists switches for each step |
+| `anysynth.py` | The same pipeline for any table: learns types, rules and swap blocks from the data |
+| `app.py` | Upload page for `anysynth.py` (Streamlit) |
 | `statmatch.py` | Statistic matching: block swaps between rows (numba) |
 | `best_of_n.py` | Scores many seeds and picks the submission |
 | `score.py` | Fast scorer built on the official evaluator code; reproduces its points exactly |

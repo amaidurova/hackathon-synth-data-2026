@@ -81,8 +81,12 @@ def importance_order(real, path=None):
 # 1. sequential CART
 # ---------------------------------------------------------------------------
 
-def cart_synthesize(real, n, order, rng, min_leaf=10, leaf_top=None, top_k=0, label_first=True, seed=0):
-    """Generate n rows column by column. real must be all-float (see to_float)."""
+def cart_synthesize(real, n, order, rng, min_leaf=10, leaf_top=None, top_k=0, label_first=True, seed=0,
+                    cat_cols=()):
+    """Generate n rows column by column. real must be all-float (see to_float).
+
+    cat_cols: integer-coded categorical columns, always fitted with a classification tree.
+    """
     syn = pd.DataFrame(index=range(n))
     done = []
     if label_first:
@@ -107,7 +111,7 @@ def cart_synthesize(real, n, order, rng, min_leaf=10, leaf_top=None, top_k=0, la
         obs = ~miss
         if obs.any() and (~smiss).any():
             yo = y[obs]
-            Tree = DecisionTreeClassifier if len(np.unique(yo)) <= 2 else DecisionTreeRegressor
+            Tree = DecisionTreeClassifier if (c in cat_cols or len(np.unique(yo)) <= 2) else DecisionTreeRegressor
             m = Tree(min_samples_leaf=leaf, random_state=seed).fit(Xr[obs], yo)
             out[~smiss] = leaf_sample(m, Xr[obs], yo, Xs[~smiss], rng)
         syn[c] = out

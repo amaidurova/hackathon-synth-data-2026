@@ -174,11 +174,16 @@ def _run(Rk, Ob, B, uflat, uptr, unit_of, N, SX, SXX, SXY, C, S, H, Tc, Tm, vali
     return accepted, total
 
 
-def match_statistics(syn, real, cols, n_iter=2_000_000, seed=0, w_corr=1.0, w_mi=1.0, verbose=False):
-    """Return syn with blocks of `cols` swapped between rows to match real's correlations and MI."""
+def match_statistics(syn, real, cols, n_iter=2_000_000, seed=0, w_corr=1.0, w_mi=1.0, verbose=False,
+                     units=None, corr_cols=None):
+    """Return syn with blocks of `cols` swapped between rows to match real's correlations and MI.
+
+    units: list of column groups swapped together (default: the ICU suffix groups).
+    corr_cols: columns whose rank correlations count (default: all); leave out unordered categories.
+    """
     from hackathon_synth_data_2026.fidelity import matrix_diff, mi_matrix
 
-    units = make_units(cols)
+    units = units or make_units(cols)
     cols = [c for u in units for c in u]
     p, n = len(cols), len(syn)
     pos = {c: k for k, c in enumerate(cols)}
@@ -212,6 +217,9 @@ def match_statistics(syn, real, cols, n_iter=2_000_000, seed=0, w_corr=1.0, w_mi
     Tm_df = mi_matrix(real_f)
     Tm = Tm_df.to_numpy()
     validc = ~np.isnan(Tc) & ~np.eye(p, dtype=bool)
+    if corr_cols is not None:
+        keep = np.isin(cols, list(corr_cols))
+        validc &= keep[:, None] & keep[None, :]
     Tc = np.nan_to_num(Tc)
 
     def current_errors():
@@ -233,10 +241,12 @@ def match_statistics(syn, real, cols, n_iter=2_000_000, seed=0, w_corr=1.0, w_mi
     # Baselines as in the evaluator: real with every column shuffled independently.
     rng = np.random.default_rng(0)
     base = real_f.apply(lambda c: pd.Series(rng.permutation(c.values), index=c.index))
-    bc = matrix_diff(real_f.corr("spearman"), base.corr("spearman"))
+    cc = cols if corr_cols is None else [c for c in cols if c in set(corr_cols)]
+    bc = matrix_diff(real_f[cc].corr("spearman"), base[cc].corr("spearman")) if len(cc) > 1 else 0.0
     bm = matrix_diff(Tm_df, mi_matrix(base))
-    P = p * (p - 1)
-    wc, wm = w_corr / (P * bc), w_mi / (P * bm)
+    P, Pc = p * (p - 1), max(len(cc) * (len(cc) - 1), 1)
+    wc = w_corr / (Pc * bc) if bc > 0 else 0.0
+    wm = w_mi / (P * bm) if bm > 0 else 0.0
     obj0 = wc * Ec.sum() + wm * Em.sum()
 
     idx = np.tile(np.arange(n), (len(units), 1))
