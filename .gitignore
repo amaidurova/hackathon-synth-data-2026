@@ -9,3 +9,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Generated outputs (reproducible with ours/synth.py)
+results/
