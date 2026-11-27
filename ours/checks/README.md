@@ -18,7 +18,7 @@ Means over seeds 0, 1 and 2, official scorer, all run on one machine (27 Nov 202
 | `anysynth.py --competition --holdout 0` | 90.17 | 0.930 | 0.967 | 0.808 | 13.7% |
 | `anysynth.py` + `extra_repair.py` | 89.90 | 0.924 | 0.965 | 0.808 | 0.9% |
 
-- v3 rule breaks: 20.1% on seed 0, 22.3% on seed 10.
+- v3 rule breaks: 20.1%, 20.7% and 22.6% on seeds 0–2, and 22.3% on seed 10.
 - The 0.9% left after repairing `anysynth.py` output is diastolic above systolic pressure.
   `extra_repair.py` does not cover it, because the repair in `synth.py` already does. Real data has 0.5%.
 
@@ -65,8 +65,20 @@ gradient boosting (0.101 vs 0.095), and the same for random forest (0.093).
 
 ## Run
 
-Works on Windows, macOS and Linux. Set up once as in `ours/README.md` (`uv sync --locked`), then
-run everything from the repo root.
+Set up once as in `ours/README.md` (`uv sync --locked`), then run everything from the repo root.
+Tested on macOS only; the scripts use nothing specific to it.
+
+One command for everything:
+
+```bash
+uv run python ours/checks/run_all.py                 # submitted file: audit, repair, audit again, viewer (under a minute)
+uv run python ours/checks/run_all.py --full          # also seeds 0-2: generate, repair, score, second utility test (about 15 minutes)
+uv run python ours/checks/run_all.py --full --sdv    # also the SDV baselines (about 40 minutes more)
+```
+
+It skips files that already exist in `results/checks/`. On macOS it sets the OpenMP workaround below by itself.
+
+Or step by step.
 
 Check and repair the submitted file. These two need no XGBoost and take a few seconds:
 
@@ -100,6 +112,7 @@ uv run python ours/checks/make_viewer.py        # writes results/checks/data_vie
 
 | File | What it does |
 | --- | --- |
+| `run_all.py` | Runs the scripts below in order |
 | `rule_audit.py` | Share of rows that break each rule, for `real_train` and each file given |
 | `extra_repair.py` | Fixes ICU flags, ventilation columns, whole numbers and range in a finished file |
 | `second_utility.py` | Logistic regression, random forest and gradient boosting: synthetic vs real training data |
