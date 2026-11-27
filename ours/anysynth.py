@@ -754,7 +754,7 @@ COMPETITION_TEMPERATURE = 0.3  # sharper labels: higher hackathon scores, less f
 
 def synthesize(df, target=None, seed=0, rows=None, holdout=0.2, id_cols=(), jitter_cols=(),
                jitter=0.25, min_leaf=10, corr_iters=10, stat_iters=None, temperature=1.0,
-               rules=True, report=True, log=print, progress=None):
+               rules=True, report=True, log=print, progress=None, rule_swaps=True):
     """Return (synthetic DataFrame, report dict). df is the uploaded table, unchanged.
 
     temperature 1.0 redraws the target with the real amount of noise (faithful). Lower values
@@ -826,11 +826,19 @@ def synthesize(df, target=None, seed=0, rows=None, holdout=0.2, id_cols=(), jitt
     log(f"{len(found)} rules ({len(reduce_rules(found))} after removing implied ones); "
         f"{before:.1%} of rows broke one before repair")
     # 6. statistic matching
-    units = swap_units(train, feats, found + equal + eq_links)
-    iters = stat_iters if stat_iters is not None else int(min(3_000_000, 12 * n * len(units)))
+    # rule_swaps: columns tied by a rule move one at a time and statistic matching rejects any swap that would
+    # break a rule; only columns recorded together (and always-equal pairs) stay locked in one block.
+    # rule_swaps=False locks every rule-linked pair into a block, as before (fewer moves are possible).
+    units = swap_units(train, feats, equal if rule_swaps else found + equal + eq_links)
+    swap_rules = ([(0, a, b, 0.0, 0.0) for a, b in found] + [(1, a, b, 0.0, 0.0) for a, b in equal]
+                  + [({"eq": 2, "le": 3, "ge": 4}[k], a, b, float(lv), float(v)) for a, lv, k, b, v in crules]
+                  if rule_swaps else [])
+    # small tables get at least 1M attempts (a few seconds); 12 per row and block would leave them under-polished
+    iters = stat_iters if stat_iters is not None else int(min(3_000_000, max(1_000_000, 12 * n * len(units))))
     if iters and len(units) > 1 and len(feats) <= 300:
         from statmatch import match_statistics
-        syn = match_statistics(syn, train, feats, iters, seed, units=units, corr_cols=ordered,
+        syn = match_statistics(syn, train, feats, iters, seed, units=units, corr_cols=ordered, rules=swap_rules,
+                               cat_cols=[c for c in feats if c in cats],
                                progress=part(0.36, 0.8, "Polishing: matching correlations and dependencies"))
         log(f"statistic matching: {iters:,} swap attempts over {len(units)} blocks ({time.time() - t0:.0f}s)")
     tick(0.8, "Enforcing category rules")
