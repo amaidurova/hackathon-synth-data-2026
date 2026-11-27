@@ -239,6 +239,38 @@ on real data.
   - a 2,000-row table whose generating formula the category rules reveal
   - a 135-row table
 
+## Independent privacy check with Anonymeter (`anonymeter_eval.py`)
+
+[Anonymeter](https://pypi.org/project/anonymeter/) runs three attacks that only see the synthetic
+table: **singling out** (find a combination of three values shared by exactly one patient),
+**linkability** (link two views of a patient) and **inference** (guess a hidden column).
+Each attack is repeated on real_test patients as a control; the risk is the success the control
+cannot explain (0 = no leak, 1 = full leak). It is a second opinion, not part of the official score.
+
+Anonymeter pins `numpy<1.27` and `pyarrow<22`, which conflicts with the project, so it runs in a
+throw-away environment and the lockfile stays untouched:
+
+```bash
+uv run --no-project --python 3.12 --with anonymeter --with pandas --with pyarrow \
+    python ours/anonymeter_eval.py ours/submissions/v4_seed12.parquet
+```
+
+It takes about 20 seconds and writes `results/anonymeter_<file>.json`. Options: `--n-attacks`
+(capped at the control size), `--n-cols`, `--secrets`, `--min-observed`, `--seed`.
+
+- **Missing values.** Anonymeter's distance is undefined when only one of two values is missing.
+  The attacker therefore uses only the 45 features observed in at least 95% of real_train, and
+  only patients complete on them (2,709 of 2,880 train, 681 of 720 control).
+- **Sanity check.** Giving it `real_train` as the "synthetic" table gives a risk of 0.98 to 1.0
+  on every attack, so the attacks do work.
+- **Result for `v4_seed12`:** linkability 0.002 and inference 0.000 (mortality, gender): no
+  detectable leak. **Singling out 0.23** (95% CI 0.19 to 0.27; 0.22 to 0.24 over seeds): the
+  attacker finds a unique patient with 26% success against 4% for the control. v2 and v3 give 0.21
+  and 0.24. The official privacy metric does not measure this, so it does not show in the 0.815.
+- **Reading the number.** Singling out here is a weak, query-based test on three columns of a
+  table whose values are all real values. It flags a real pattern worth knowing about, but it is
+  not proof of re-identification.
+
 ## Reproducibility
 
 - **Same machine.** A seed gives the same file every time. `synth.py` makes v4 by default;
@@ -267,6 +299,7 @@ on real data.
 | `score.py` | Fast scorer built on the official evaluator code; reproduces its points exactly |
 | `experiments.py`, `configs.json` | Runs configs: `cv` (utility on internal folds of real_train) or `official` |
 | `cv_privacy.py` | Privacy check on internal folds (held-out real_train rows as the control set) |
+| `anonymeter_eval.py` | Independent privacy attacks with Anonymeter (singling out, linkability, inference) |
 | `tune_label_model.py` | CV comparison of risk models for relabelling |
 | `train_importance.py`, `train_imp.json` | Mortality importance ranking on real_train (sets the column order) |
 | `submissions/` | Scored submissions and their leaderboards |
