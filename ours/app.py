@@ -8,6 +8,7 @@ import html
 import importlib
 import io
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -33,6 +34,14 @@ if getattr(A, "_loaded_stamp", None) != _stamp:
 EXAMPLE = Path(__file__).resolve().parents[1] / "data/real_train.parquet"
 EXAMPLE_CACHE = Path(__file__).resolve().parent / "example_cache"  # pre-computed, shipped with the repo
 LOCAL_CACHE = Path(__file__).resolve().parents[1] / "results/app_cache"  # results made on this machine
+# Public demo (e.g. behind a tunnel for a QR code): never show rows of the real tables.
+PUBLIC_DEMO = os.environ.get("SYNTH_PUBLIC_DEMO") == "1"
+# The ICU example with default settings shows our hackathon submission and its official evaluator scores.
+SUBMISSION = Path(__file__).resolve().parent / "submissions/v4_seed12.parquet"
+SUBMISSION_BOARD = Path(__file__).resolve().parent / "submissions/leaderboard_v4.csv"
+SUBMISSION_SEED = 12
+# target, seed, rows, holdout, identifier columns, jitter columns, fast mode, competition mode
+EXAMPLE_DEFAULTS = ("mortality", 0, 0, 0.2, (), (), False, False)
 
 st.set_page_config(page_title="Synthetic data generator", page_icon="🧬", layout="wide")
 
@@ -48,6 +57,65 @@ DIV_RANGE = ["#338ced", "#383838", "#eb6263"] if DARK else ["#1b64be", "#efefef"
 @st.cache_data(show_spinner=False)
 def load(data, name):
     return A.read_table(io.BytesIO(data), name)
+
+
+@st.cache_data(show_spinner=False)
+def example_hash():
+    return hashlib.sha256(EXAMPLE.read_bytes()).hexdigest() if EXAMPLE.exists() else None
+
+
+@st.cache_data(show_spinner=False)
+def submission_result():
+    """Our hackathon submission (v4, best of 30 seeds) with the scores the official evaluator gave it on the
+    hidden test patients. Rules and column types are worked out from the real training table, and the rule
+    checks are run on the submitted file itself."""
+    syn = pd.read_parquet(SUBMISSION)
+    board = pd.read_csv(SUBMISSION_BOARD)
+    row = board[board.seed == SUBMISSION_SEED].iloc[0]
+    real = pd.read_parquet(EXAMPLE)
+    schema = A.detect_schema(real)
+    enc = A.encode(real, schema)
+    feats = [c for c in enc.columns if c != "mortality"]
+    order, equal = A.find_rules(enc, [c for c in feats if schema[c]["kind"] == "numeric"])
+    crules = A.find_category_rules(enc, schema, feats)
+    s = A.encode(syn, schema)
+    rep = dict(
+        score_basis="official", target="mortality", task="binary", seed=SUBMISSION_SEED, temperature=0.3,
+        rows_in=len(real), rows_out=len(syn), fit_rows=len(real), holdout_rows=0,
+        overall=float(row.points), utility=float(row.utility), fidelity=float(row.fidelity),
+        privacy=float(row.privacy),
+        official=dict(ap_tstr=float(row.ap_tstr), ap_trtr=float(row.ap_trtr), near_copy=float(row.priv_near_copy),
+                      membership=float(row.priv_membership), copy_rate=float(row.priv_copy_rate),
+                      mean_points=float(board.points.mean()), seeds=int(len(board))),
+        fidelity_parts=dict(marginals=float(row.fid_marginals), correlation=float(row.fid_correlation),
+                            dependency=float(row.fid_dependency), missingness=float(row.fid_missingness)),
+        columns={c: {k: v for k, v in i.items() if k != "levels"} for c, i in schema.items()},
+        rules=[f"{a} <= {b}" for a, b in A.reduce_rules(order)] + [f"{a} == {b}" for a, b in equal],
+        rule_violations_before_repair=None, rule_violations=A.rule_violations(s, order),
+        category_rules=[A.describe_category_rule(schema, r) for r in crules],
+        category_violations_before_repair=None, category_violations=A.category_violations(s, crules),
+        swap_blocks=None, warnings=[], seconds=0.0)
+    return syn, rep
+
+
+def official_summary(rep):
+    o, f = rep["official"], rep["fidelity_parts"]
+    return "\n".join([
+        "Our hackathon submission, scored by the official evaluator",
+        f"overall   {rep['overall']:.2f} / 100   (about 94.4 is the most any method can reach)",
+        f"utility   {rep['utility']:.3f}   average precision on the hidden test patients: "
+        f"{o['ap_tstr']:.3f} trained on synthetic vs {o['ap_trtr']:.3f} trained on real",
+        f"fidelity  {rep['fidelity']:.3f}   marginals {f['marginals']:.3f}, correlation {f['correlation']:.3f}, "
+        f"dependency {f['dependency']:.3f}, missingness {f['missingness']:.3f}",
+        f"privacy   {rep['privacy']:.3f}   1 - worst of: exact copies {o['copy_rate']:.3f}, near copies "
+        f"{o['near_copy']:.3f}, membership inference {o['membership']:.3f}",
+        f"rules     {len(rep['rules'])} order and {len(rep['category_rules'])} category rules; rows breaking one: "
+        f"{rep['rule_violations']:.1%} and {rep['category_violations']:.1%}"])
+
+
+def repair_line(before, after):
+    return (f"Rows breaking one: {after:.1%} in this table" if before is None
+            else f"Rows breaking one: {before:.1%} before repair, {after:.1%} after")
 
 
 def to_bytes(df, kind):
@@ -199,18 +267,23 @@ def heatmap_chart(cr, cs, show):
     ).properties(height=max(300, 22 * len(show)))
 
 
-def scatter_chart(R, S, x, y, n=1500, seed=0):
+def scatter_charts(R, S, x, y, n=1500, seed=0):
+    """Real and synthetic scatter as two separate charts on the same axes, so the page can place them
+    side by side on a wide screen and one above the other on a phone."""
+    both = pd.concat([R[[x, y]], S[[x, y]]]).dropna()
+    xd = [float(both[x].min()), float(both[x].max())] if len(both) else None
+    yd = [float(both[y].min()), float(both[y].max())] if len(both) else None
     parts = []
     for name, f, colr in (("Real", R, REAL_C), ("Synthetic", S, SYN_C)):
         pts = f[[x, y]].dropna()
         pts = pts.sample(min(n, len(pts)), random_state=seed) if len(pts) else pts
         r = f[[x, y]].corr("spearman").iloc[0, 1]
         parts.append(alt.Chart(pts).mark_circle(size=22, opacity=0.4, color=colr).encode(
-            x=alt.X(f"{x}:Q", scale=alt.Scale(zero=False), title=x),
-            y=alt.Y(f"{y}:Q", scale=alt.Scale(zero=False), title=y),
+            x=alt.X(f"{x}:Q", scale=alt.Scale(zero=False, domain=xd, nice=True), title=x),
+            y=alt.Y(f"{y}:Q", scale=alt.Scale(zero=False, domain=yd, nice=True), title=y),
             tooltip=[alt.Tooltip(f"{x}:Q"), alt.Tooltip(f"{y}:Q")],
-        ).properties(title=f"{name} (rank correlation {r:.2f})", height=340))
-    return alt.hconcat(*parts).resolve_scale(x="shared", y="shared")
+        ).properties(title=f"{name} (rank correlation {r:.2f})", height=320))
+    return parts
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +416,23 @@ def design():
     [data-testid="stFileUploaderDropzone"] button p {font-size: 1.35rem !important; font-weight: 650;}
     [data-testid="stFileUploaderDropzone"] button [data-testid="stIconMaterial"] {
         font-size: 2rem !important; width: 2rem !important; height: 2rem !important;}
+    /* "Limit 200MB per file • CSV, TSV, …" wraps inside the box instead of running out of it on phones */
+    [data-testid="stFileUploaderDropzoneInstructions"] {max-width: 100%; min-width: 0; box-sizing: border-box;}
+    [data-testid="stFileUploaderDropzoneInstructions"] * {white-space: normal !important;
+        overflow-wrap: anywhere; max-width: 100%; min-width: 0;}
+    @media (max-width: 640px) {
+        /* phones: the four steps stay one compact row instead of stacking into a tall column */
+        .st-key-workflow [data-testid="stHorizontalBlock"] {flex-wrap: nowrap !important; gap: 0 !important;}
+        .st-key-workflow [data-testid="stColumn"] {width: 25% !important; min-width: 0 !important;
+            flex: 1 1 0 !important;}
+        .st-key-workflow button {min-height: 56px; padding: .35rem .4rem .35rem 1rem;
+            margin-left: -10px; width: calc(100% + 10px);}
+        .st-key-workflow [data-testid="stColumn"]:first-child button {padding-left: .45rem;}
+        .st-key-workflow button p {font-size: .74rem !important; line-height: 1.15;}
+        [data-testid="stFileUploader"] {padding: .8rem;}
+        [data-testid="stFileUploaderDropzone"] {min-height: 220px; gap: 1rem; padding: .5rem !important;}
+        [data-testid="stFileUploaderDropzone"] button {padding: 1rem 1.2rem; min-height: 4rem;}
+        [data-testid="stFileUploaderDropzone"] button p {font-size: 1.1rem !important;}}
     [data-testid="stMetric"] {background: PANEL; border: 1px solid #51aa8844;
         border-top: 4px solid MINT; border-radius: 16px; padding: 1.2rem; min-height: 132px;}
     [data-testid="stMetricValue"] {color: MINT;}
@@ -352,6 +442,21 @@ def design():
     .score-card-text {font: 600 1.4rem/1.3 'Aptos', 'Segoe UI', sans-serif;
         margin: 0; padding: 0; font-variant-numeric: lining-nums;}
     .score-card-value {color: MINT; margin-top: .3rem;}
+    /* info tooltips on the score cards: hover (desktop) or tap (phones; cursor:pointer lets iOS react to taps).
+       The tooltip is placed against the whole card row, so it opens below it at full width and never runs
+       off a phone screen. */
+    .score-cards {position: relative;}
+    .score-card-head {display: flex; align-items: center; justify-content: space-between; gap: .5rem;}
+    .info {display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+        width: 1.6rem; height: 1.6rem; border-radius: 50%; border: 1.5px solid currentColor;
+        font: italic 700 .9rem/1 Georgia, serif; opacity: .5; cursor: pointer; user-select: none;}
+    .info:hover, .info:focus {opacity: 1; outline: none;}
+    .info .tip {display: none; position: absolute; left: 0; right: 0; top: calc(100% + .6rem); z-index: 30;
+        background: TIP_BG; color: TIP_TEXT; font: 400 .95rem/1.5 'Aptos', 'Segoe UI', sans-serif;
+        font-style: normal; text-align: left; padding: .85rem 1rem; border-radius: 14px;
+        box-shadow: 0 10px 28px #0000002e;}
+    .info .tip b {font-weight: 700;}
+    .info:hover .tip, .info:focus .tip {display: block;}
     @media (max-width: 700px) {.score-cards {grid-template-columns: repeat(2, minmax(0, 1fr));}}
     [data-testid="stMetricLabel"] p,
     [data-testid="stMetricValue"], [data-testid="stMetricValue"] > div {
@@ -392,7 +497,8 @@ def design():
        .replace("MINT", MINT).replace("PANEL", "#1c3028" if DARK else "#f0faf5")
        .replace("LOADING_SURFACE", SURFACE_C).replace("LOADING_TEXT", TEXT_C)
        .replace("FILE_TEXT", "#b5b9bf" if DARK else "#70757d").replace("NAV_TEXT", TEXT_C)
-       .replace("PAGE_SURFACE", SURFACE_C))
+       .replace("PAGE_SURFACE", SURFACE_C)
+       .replace("TIP_BG", "#f0faf5" if DARK else "#14213D").replace("TIP_TEXT", "#14213D" if DARK else "#ffffff"))
 
 
 def metric_triangle(rep):
@@ -519,17 +625,77 @@ def patient_record(syn):
                       on_click=change_patient, args=(1,), key="patient_next")
 
 
+def metric_tips(rep):
+    """What each score means, with this run's numbers (shown in the score cards' info tooltips)."""
+    if rep.get("score_basis") == "official":
+        o, f = rep["official"], rep["fidelity_parts"]
+        return {
+            "Overall": ("Official hackathon score of our submission: utility, fidelity and privacy averaged and "
+                        "scaled to 100 by the organisers' evaluator. About 94.4 is the most any method can reach."),
+            "Utility": (f"A model trained on this synthetic table reaches {o['ap_tstr'] / o['ap_trtr']:.0%} of the "
+                        f"average precision of the same model trained on the real training data, both tested on "
+                        f"hidden real test patients the generator never saw."),
+            "Fidelity": (f"How closely the synthetic table matches the real training data: distributions "
+                         f"{f['marginals']:.3f}, correlations {f['correlation']:.3f}, dependencies "
+                         f"{f['dependency']:.3f}, missing values {f['missingness']:.3f}."),
+            "Privacy": (f"Official privacy test against hidden real test patients: 1 minus the worst risk found "
+                        f"(exact copies {o['copy_rate']:.0%}, near copies {o['near_copy']:.0%}, membership "
+                        f"inference {o['membership']:.0%}). About 0.83 is the most any method can reach, because "
+                        f"some real patients have too few demographics recorded."),
+        }
+    tips = {}
+    if "overall" in rep:
+        tips["Overall"] = (f"Mean of utility, fidelity and privacy. Compare it with the best achievable value, "
+                           f"{rep['overall_real']:.1f}, not with 100: a table as useful as real data, as close to "
+                           f"the real rows as a fresh sample of real rows, and with no sign of copying.")
+    if "utility" in rep:
+        lo, hi = rep["utility_interval"]
+        tips["Utility"] = (f"A model trained on this synthetic data performs at {rep['utility_ratio']:.0%} of one "
+                           f"trained on real data (could be {lo:.0%} to {hi:.0%}), both tested on real rows the "
+                           f"generator never saw. 1.000 means exactly as useful as real data; performing above 100% "
+                           f"counts against the score too, because the outcome would look easier to predict than it is.")
+    elif "fidelity_real" in rep:
+        tips["Utility"] = "Utility needs a main outcome that the real data itself can predict."
+    if "fidelity" in rep:
+        if rep.get("fidelity_basis") == "unseen rows":
+            tips["Fidelity"] = (f"How closely distributions, correlations, dependencies and missing values match real "
+                                f"rows the generator never saw. Best achievable: {rep['fidelity_real']:.3f}, what a "
+                                f"fresh sample of real rows scores. Measured on the training rows it would read "
+                                f"{rep['fidelity_train']:.3f}, which flatters it.")
+        else:
+            tips["Fidelity"] = ("How closely distributions, correlations, dependencies and missing values match the "
+                                "real rows. Measured on the rows the generator learned from, which flatters it.")
+    if "privacy" in rep:
+        groups = ", ".join(f"{n}: {g['closer']:.0%}" for n, g in rep.get("privacy_groups", {}).items())
+        tips["Privacy"] = (f"Share of synthetic rows that sit closer to a training row than to a real row the generator "
+                           f"never saw ({groups}). 50% means no sign of copying and scores 1.000. It means no sign of "
+                           f"copying, not that the data is anonymous against every attack. Exact copies of training "
+                           f"rows: {rep['exact_copies']:.1%}.")
+    return tips
+
+
 def result_page_content(name, syn, rep):
     st.download_button("Download CSV ↓", to_bytes(syn, "csv"),
                        f"{Path(name).stem}_synthetic.csv", "text/csv", type="primary", width="stretch")
     st.divider()
     st.subheader("Your data, evaluated.")
-    st.caption(f"{len(syn):,} synthetic rows are ready.")
+    official = rep.get("score_basis") == "official"  # details are in the ⓘ tooltips and the Report tab
+    st.caption(f"{len(syn):,} synthetic rows are ready" + (" · official hackathon score" if official else "") + ".")
     metrics = [("Overall", f"{rep['overall']:.1f} / 100" if "overall" in rep else "Not scored")]
     metrics += [(label, f"{rep[key]:.3f}" if key in rep else "Not scored")
                 for label, key in (("Utility", "utility"), ("Fidelity", "fidelity"), ("Privacy", "privacy"))]
+    tips = metric_tips(rep)
+
+    def info(label):  # ⓘ with a tooltip: hover on desktop, tap on phones; opens below the card row
+        text = tips.get(label)
+        if not text:
+            return ""
+        return (f'<span class="info" tabindex="0" role="button" aria-label="About {label}">i'
+                f'<span class="tip" role="tooltip"><b>{label}</b><br>{html.escape(text)}</span></span>')
+
     st.html('<div class="score-cards">' + ''.join(
-        f'<div class="score-card"><div class="score-card-text">{label}</div>'
+        f'<div class="score-card"><div class="score-card-head"><div class="score-card-text">{label}</div>'
+        f'{info(label)}</div>'
         f'<div class="score-card-text score-card-value">{value}</div></div>'
         for label, value in metrics) + '</div>')
     st.image(metric_triangle(rep), width="stretch")
@@ -573,21 +739,36 @@ def page_header():
 
 
 def workflow_steps(active):
+    """The steps are also the navigation: every step you can reach is clickable, from any page.
+    Upload starts again with a new table, Generate opens the settings for the current table,
+    Download shows the results, Explore opens the charts. The current step stays highlighted."""
+    has_source = "source" in st.session_state
+    has_result = "result" in st.session_state
+    reachable = {1: has_source or has_result, 2: has_source, 3: has_result, 4: has_result}
     with st.container(key="workflow"):
         columns = st.columns(4, gap=None)
         for i, (column, label) in enumerate(zip(columns, ("01 / Upload", "02 / Generate", "03 / Download", "04 / Explore")), 1):
             with column, st.container(key="active_step" if i == active else f"workflow_step_{i}"):
-                enabled = "result" in st.session_state and ((i == 4 and active != 4) or (i == 3 and active == 4))
-                if st.button(label, key=f"step_{i}", disabled=not enabled, width="stretch"):
-                    if i == 4:
-                        st.switch_page(explore_page_ref)
-                    else:
+                if st.button(label, key=f"step_{i}", disabled=i == active or not reachable[i], width="stretch"):
+                    if i == 1:  # same as "Change table"
+                        for field in ("source", "result", "result_context", "editing_generation"):
+                            st.session_state.pop(field, None)
+                        st.switch_page(create_page_ref)
+                    elif i == 2:
+                        st.session_state["editing_generation"] = True
+                        st.switch_page(create_page_ref)
+                    elif i == 3:
                         st.session_state["editing_generation"] = False
                         st.switch_page(create_page_ref)
+                    else:
+                        st.switch_page(explore_page_ref)
 
 
 def create_page():
     page_header()
+    # A chart tooltip shown on the Explore page can be left on screen after switching pages; this page has
+    # no such charts, so hide any leftover one here.
+    st.html("<style>#vg-tooltip-element, .vg-tooltip {display: none !important;}</style>")
     ready = "result" in st.session_state and not st.session_state.get("editing_generation", False)
     active = 3 if ready else (2 if st.session_state.get("source") else 1)
     with st.container():
@@ -608,7 +789,9 @@ def create_page():
             if EXAMPLE.exists() and st.button("Try the ICU example ↗", width="stretch"):
                 st.session_state["source"] = (EXAMPLE.name, EXAMPLE.read_bytes())
                 st.rerun()
-            st.caption("Your data stays on this machine.")
+            st.caption("Public demo: files are processed on our presenting laptop for this session; only the "
+                       "synthetic result is kept, to make repeats instant." if PUBLIC_DEMO
+                       else "Your data stays on this machine.")
             return
 
         name, data = st.session_state["source"]
@@ -630,10 +813,13 @@ def create_page():
             suggested = candidates[-1] if candidates else None
         if previous is not None:
             suggested = previous[1]
-        target_choice = st.selectbox("Column to predict", choices,
+        target_choice = st.selectbox("Main outcome", choices,
                                     index=choices.index(suggested) if suggested is not None else 0,
                                     key=f"target_{data_hash}",
-                                    help="We suggest an outcome column when possible. Choose (none) if your table has no outcome.")
+                                    help="The result this data will be used to study, for example mortality. We keep its "
+                                         "link to the other columns realistic, and test it: a model trained on the "
+                                         "synthetic data must predict it on real rows. Nothing is predicted about real "
+                                         "patients. Choose (none) if your table has no outcome.")
         target = None if target_choice == "(none)" else target_choice
         with st.expander("Advanced settings · ready to use defaults", expanded=False):
             seed = st.number_input("Seed", 0, 10_000, previous[2] if previous else 0)
@@ -682,13 +868,18 @@ def create_page():
 
         on_progress(0.0, "Starting …")
 
+        settings = (target, int(seed), int(rows), float(holdout), tuple(ids), tuple(jitter), bool(fast), bool(competition))
         try:
-            syn, rep, saved = A.cached_synthesize(
-                df, data_hash, target=target, seed=seed, rows=rows or None, holdout=holdout, id_cols=ids,
-                jitter_cols=jitter, corr_iters=3 if fast else 10, stat_iters=300_000 if fast else None,
-                temperature=A.COMPETITION_TEMPERATURE if competition and target else 1.0,
-                cache_dirs=[EXAMPLE_CACHE, LOCAL_CACHE], write_dir=LOCAL_CACHE, refresh=refresh,
-                log=lambda *_: None, progress=on_progress)
+            if (data_hash == example_hash() and settings == EXAMPLE_DEFAULTS and not refresh
+                    and SUBMISSION.exists() and SUBMISSION_BOARD.exists()):
+                syn, rep = submission_result()  # the ICU example as-is: our submission, officially scored
+            else:
+                syn, rep, saved = A.cached_synthesize(
+                    df, data_hash, target=target, seed=seed, rows=rows or None, holdout=holdout, id_cols=ids,
+                    jitter_cols=jitter, corr_iters=3 if fast else 10, stat_iters=300_000 if fast else None,
+                    temperature=A.COMPETITION_TEMPERATURE if competition and target else 1.0,
+                    cache_dirs=[EXAMPLE_CACHE, LOCAL_CACHE], write_dir=LOCAL_CACHE, refresh=refresh,
+                    log=lambda *_: None, progress=on_progress)
         except Exception as exc:
             animation.empty()
             st.error(f"Generation failed: {exc}")
@@ -713,9 +904,9 @@ def details_page():
         return
     _, syn, rep = st.session_state["result"]
     name, df, target = st.session_state["result_context"]
-    st.caption(f"Showing the last completed result for {name}.")
-    with st.expander("Original table"):
-        data_table(df.head(50), width="stretch", height=220)
+    if not PUBLIC_DEMO:  # the public demo never shows rows of the real table
+        with st.expander("Original table"):
+            data_table(df.head(50), width="stretch", height=220)
     st.download_button("Download Parquet", to_bytes(syn, "parquet"),
                        f"{Path(name).stem}_synthetic.parquet", width="content")
     kinds = {c: i["kind"] for c, i in rep["columns"].items()}
@@ -732,8 +923,8 @@ def details_page():
             st.markdown("**Per-column similarity** (worst first)")
             data_table(scores, hide_index=True, width="stretch", height=420, column_config={
                 "similarity": st.column_config.ProgressColumn(format="%.3f", min_value=0, max_value=1),
-                "missing real": st.column_config.NumberColumn(format="%.1%"),
-                "missing synthetic": st.column_config.NumberColumn(format="%.1%")})
+                "missing real": st.column_config.NumberColumn(format="percent"),
+                "missing synthetic": st.column_config.NumberColumn(format="percent")})
         with left:
             col = st.selectbox("Column", scores["column"].tolist() or [c for c in kinds if kinds[c] != "id"])
             tab = comparison(df, syn, col, kinds[col])
@@ -741,8 +932,8 @@ def details_page():
             with st.expander("As a table"):
                 data_table(tab.pivot(index=["bin", "value"], columns="source", values="share").reset_index(level=0, drop=True),
                              width="stretch", column_config={
-                                 "real": st.column_config.NumberColumn(format="%.1%"),
-                                 "synthetic": st.column_config.NumberColumn(format="%.1%")})
+                                 "real": st.column_config.NumberColumn(format="percent"),
+                                 "synthetic": st.column_config.NumberColumn(format="percent")})
 
     with t_rel:
         numc = [c for c in kinds if kinds[c] in ("numeric", "bool", "datetime")]
@@ -772,8 +963,8 @@ def details_page():
                     "deeply coloured squares, and hover one for the exact values. The table under the heatmap lists the "
                     "biggest differences; check those pairs in the scatter plot further down.")
             strength = cr.abs().where(off).sum().sort_values(ascending=False)
-            show = st.multiselect("Columns in the heatmap (default: the 20 most connected)", numc,
-                                  default=strength.index[:20].tolist())
+            show = st.multiselect("Columns in the heatmap (default: the 12 most connected)", numc,
+                                  default=strength.index[:12].tolist())
             if len(show) >= 2:
                 st.altair_chart(heatmap_chart(cr, cs, show), width="stretch", theme="streamlit")
                 st.caption("Grey: same strength as in the real data · blue: weaker in the synthetic data · red: "
@@ -805,9 +996,17 @@ def details_page():
                 x = c1.selectbox("Horizontal axis", cont, index=int(a0))
                 y = c2.selectbox("Vertical axis", cont, index=int(b0))
                 if x != y:
-                    st.altair_chart(scatter_chart(R, Sy, x, y), width="stretch", theme="streamlit")
-                    st.caption("Up to 1,500 random rows from each table. Matching shapes mean the relationship between "
-                               "the two columns survived.")
+                    real_plot, syn_plot = scatter_charts(R, Sy, x, y)
+                    if PUBLIC_DEMO:  # no real rows leave the laptop: synthetic points only, real data as one number
+                        st.altair_chart(syn_plot, width="stretch", theme="streamlit")
+                        st.caption(f"Public demo: real rows are not shown. In the real data these two columns have a "
+                                   f"rank correlation of {R[[x, y]].corr('spearman').iloc[0, 1]:.2f}; the synthetic "
+                                   f"points above should show the same trend.")
+                    else:
+                        for place, plot in zip(st.columns(2), (real_plot, syn_plot)):  # stack on phones
+                            place.altair_chart(plot, width="stretch", theme="streamlit")
+                        st.caption("Up to 1,500 random rows from each table. Matching shapes mean the relationship "
+                                   "between the two columns survived.")
 
     with t_rules:
         st.markdown("Rules that hold in **every** real row and would rarely hold by chance are learned from the data "
@@ -817,17 +1016,16 @@ def details_page():
         left, right = st.columns(2)
         with left:
             st.markdown(f"**Order rules (A ≤ B): {len(rep['rules'])}**  \n"
-                        f"Rows breaking one: {rep['rule_violations_before_repair']:.1%} before repair, "
-                        f"{rep['rule_violations']:.1%} after")
+                        + repair_line(rep["rule_violations_before_repair"], rep["rule_violations"]))
             if rep["rules"]:
                 data_table(pd.DataFrame({"rule": rep["rules"]}), hide_index=True, width="stretch", height=320)
+            blocks = (f" Linked columns move as one block during statistic matching ({rep['swap_blocks']} blocks)."
+                      if rep.get("swap_blocks") else "")
             st.caption("For example lowest ≤ highest, or admission ≤ discharge. Rules implied by two others are "
-                       f"not listed. Linked columns move as one block during statistic matching ({rep['swap_blocks']} "
-                       "blocks).")
+                       "not listed." + blocks)
         with right:
             st.markdown(f"**Category rules: {len(crules)}**  \n"
-                        f"Rows breaking one: {rep.get('category_violations_before_repair', 0):.1%} before repair, "
-                        f"{rep.get('category_violations', 0):.1%} after")
+                        + repair_line(rep.get("category_violations_before_repair", 0), rep.get("category_violations", 0)))
             if crules:
                 data_table(pd.DataFrame({"rule": crules}), hide_index=True, width="stretch", height=320)
             st.caption("For example *if work_type = children then ever_married = No*, or *... then age ≤ 16*. "
@@ -838,14 +1036,14 @@ def details_page():
                                     "missing": i["missing"], "rare values pooled": i.get("pooled", 0)}
                                    for c, i in rep["columns"].items()]),
                      hide_index=True, width="stretch",
-                     column_config={"missing": st.column_config.NumberColumn(format="%.1%")})
+                     column_config={"missing": st.column_config.NumberColumn(format="percent")})
         st.caption("Identifier columns get fresh values. Text columns with more than 50 distinct values have values "
                    f"seen fewer than {A.RARE} times pooled into '{A.OTHER}', so rare values cannot point to a person.")
 
     with t_raw:
         st.download_button("Download report (JSON)", json.dumps(rep, indent=2, default=str),
                            f"{Path(name).stem}_synthetic.report.json", "application/json")
-        st.code(A.summary(rep), language=None)
+        st.code(official_summary(rep) if rep.get("score_basis") == "official" else A.summary(rep), language=None)
 
 design()
 create_page_ref = st.Page(create_page, title="Create", icon=":material/auto_awesome:", default=True)
